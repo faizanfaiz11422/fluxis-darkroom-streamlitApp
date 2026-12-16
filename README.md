@@ -1,28 +1,61 @@
-# FLüXiS Darkroom — Streamlit Photo Editor
+<div align="center">
 
-A modular, non-destructive Lightroom-inspired photo editor built with **Streamlit**, **Pillow**, **NumPy**, **OpenCV (`opencv-python-headless`)**, and **SciPy**.
+# FLüXiS Darkroom
 
-## Architecture
+### *Non-Destructive RAW-Style Tonal, Color & Curve Studio*
 
-- `streamlit_app.py` — Default Streamlit Community Cloud entrypoint that launches `app.main()`.
-- `app.py` — Streamlit darkroom layout (`layout="wide"`), two-column stationary canvas + scrollable control panel, `@st.fragment` interaction isolation, conditional active-panel rendering, 1280px session-staged live preview, live RGB/Luminance SVG histogram, comparison views (Edited, Split Wipe, Side-by-Side, Original), and on-demand full-resolution export.
-- `image_engine.py` — Dual-resolution vectorized float32 image processing pipeline (fast EXIF/JPEG-draft 1280px preview decoder + low-memory full-res sequential export): Geometry (90°/fine straighten, flips, aspect crop), Light (EV Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Gamma), Color (Temperature/Tint, Vibrance with skin-tone protection, Saturation, 8-band feathered HSL Color Mixer), PCHIP Tone Curves (Master RGB + R/G/B), 3-Way Color Grading, and resolution-consistent Detail/Optics (Sharpen, Bilateral Denoise, Vignette, Film Grain).
-- `presets.py` — Canonical edit state schema, Tone Curve shape presets, Film/Look presets (*Crisp Landscape*, *Warm Portrait*, *Moody Film*, *B&W Silver*, *Cinestill Dusk*), Lightroom `.xmp`/`.lrtemplate` parser, and JSON recipe serialization/validation.
-- `.streamlit/config.toml` — Darkroom theme palette (`#0D0E11` canvas, `#15171C` control surface, `#E5A93C` amber accent).
-- `requirements.txt` — Cloud-ready Python dependencies pinning `opencv-python-headless` to avoid `libGL.so.1` system dependency errors.
+[![Streamlit App](https://img.shields.io/badge/Launch%20App-Streamlit%20Cloud-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white)](https://fluxisdarkroom.streamlit.app/)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
+[![OpenCV](https://img.shields.io/badge/OpenCV-Headless-5C3EE8?style=for-the-badge&logo=opencv&logoColor=white)](https://pypi.org/project/opencv-python-headless/)
 
-## Local Development
+<br>
 
-```bash
-python -m venv .venv
-source .venv/bin/activate  # On Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-streamlit run streamlit_app.py
-```
+<a href="https://fluxisdarkroom.streamlit.app/" target="_blank">
+  <img src="https://img.shields.io/badge/%E2%96%B6%EF%B8%8E%20OPEN%20FL%C3%BCXiS%20DARKROOM%20LIVE-0F172A?style=for-the-badge&logo=sparkles&logoColor=F59E0B" alt="Open FLüXiS Darkroom">
+</a>
 
-## Deploying to Streamlit Community Cloud
+<br>
 
-1. Push `streamlit_app.py`, `app.py`, `image_engine.py`, `presets.py`, `requirements.txt`, and `.streamlit/config.toml` to a GitHub repository.
-2. Open [share.streamlit.io](https://share.streamlit.io) and click **New app**.
-3. Select your repository, branch, and keep **Main file path** as `streamlit_app.py` (or `app.py`).
-4. Click **Deploy**. Because `requirements.txt` uses `opencv-python-headless` and pure Python/wheel scientific libraries (`numpy`, `scipy`, `Pillow`), no `packages.txt` OS-level apt dependencies are required.
+**[Live Demo](https://fluxisdarkroom.streamlit.app/)** • **[Features](#key-features)** • **[Architecture](#pipeline--performance-architecture)** • **[Local Setup](#getting-started-locally)**
+
+</div>
+
+---
+
+## Overview
+
+**FLüXiS Darkroom** is a Lightroom-inspired, non-destructive photo editing web application built with **Streamlit**, **NumPy**, **Pillow**, and **OpenCV (`opencv-python-headless`)**. Designed with a darkroom workspace aesthetic, it pairs an anchored photo preview with a live RGB/Luminance histogram and modular tonal, color, curve, and detail controls—plus shareable **JSON edit recipes**.
+
+---
+
+## Key Features
+
+* **Light Controls:** Adjust Exposure (EV), Contrast, Highlights recovery, Shadows lift, Whites, Blacks, and midtone Gamma.
+* **Color & HSL Mixer:** Fine-tune White Balance (Temperature and Tint), Vibrance, Saturation, and per-band Hue, Saturation, and Luminance across major color ranges.
+* **RGB & Per-Channel Tone Curves:** Shape tonal response across Master RGB as well as individual Red, Green, and Blue channels using spline/LUT interpolation and preset curve shapes.
+* **Color Grading & Detail Polish:** Apply 3-way tonal color grading, sharpening, smoothing/denoise, vignette, film grain, and geometric transforms (rotation, flips, crops).
+* **Presets, Comparison & JSON Recipes:** Switch between built-in looks, toggle Original vs. Edited comparison, export/import non-destructive adjustment recipes in JSON, and export finished images in standard formats.
+
+---
+
+## Pipeline & Performance Architecture
+
+| Layer | Purpose | Implementation |
+| :--- | :--- | :--- |
+| **Staged Caching** | Avoids redundant recomputation when unrelated sliders change | `@st.cache_data(max_entries=16)` across decode, light/curve, color/grading, and detail/geometry stages |
+| **Fragment Isolation** | Keeps slider/preview updates responsive without full-page reruns | `@st.fragment` around interactive workspace controls and preview |
+| **Darkroom Workspace** | Keeps the photograph intact in view while controls scroll | Split layout with anchored preview canvas and scrollable right-hand adjustment stack |
+| **On-Demand Export** | Defers final format encoding until download is requested | Encodes output bytes inside export/download actions |
+
+---
+
+## Project Structure
+
+```text
+fluxis-darkroom/
+├── streamlit_app.py   # Entry point calling main() from app.py
+├── app.py             # Streamlit UI, darkroom layout, fragments & state management
+├── image_engine.py    # Vectorized NumPy / OpenCV / PIL image-processing stages
+├── presets.py         # Built-in looks, curve presets & JSON recipe helpers
+├── requirements.txt   # Cloud-safe Python dependencies
+└── README.md          # Project documentation
