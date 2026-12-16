@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import copy
+import gc
 import glob
+import hashlib
 import io
 import os
 from typing import Any, Dict, List, Tuple
@@ -20,9 +22,12 @@ from image_engine import (
     build_curve_lut,
     compute_histogram,
     decode_image_float32,
+    decode_preview_float32,
     encode_export_image,
     float32_to_uint8,
+    get_image_dimensions,
     make_split_comparison,
+    process_image_float32_lowmem,
 )
 from presets import (
     CROP_RATIOS,
@@ -35,6 +40,9 @@ from presets import (
     recipe_from_json,
     recipe_to_json,
 )
+
+PREVIEW_MAX_EDGE = 1280
+PANEL_NAMES: Tuple[str, ...] = ("Light", "Color", "Curve", "Grading", "Detail", "Geometry", "Presets")
 
 
 def _inject_darkroom_css() -> None:
@@ -58,14 +66,9 @@ def _inject_darkroom_css() -> None:
             padding-right: 1.25rem;
             max-width: 100%;
         }
-        div[data-baseweb="tab-list"] {
+        div[data-testid="stRadio"] > div[role="radiogroup"] {
             flex-wrap: wrap;
-            gap: 0.35rem;
-        }
-        div[data-baseweb="tab-list"] button {
-            padding-left: 0.45rem;
-            padding-right: 0.45rem;
-            font-size: 0.82rem;
+            gap: 0.25rem 0.65rem;
         }
         .histogram-box {
             background: #090a0d;
@@ -78,6 +81,7 @@ def _inject_darkroom_css() -> None:
             font-size: 0.78rem;
             color: #8f96a3;
             font-variant-numeric: tabular-nums;
+            line-height: 1.45;
         }
         </style>
         """,
@@ -86,7 +90,7 @@ def _inject_darkroom_css() -> None:
 
 
 def _freeze(obj: Any) -> Any:
-    """Convert nested dicts/lists into canonical sorted hashable tuples for @st.cache_data."""
+    """Convert nested dicts/lists into canonical sorted hashable tuples for lightweight stage keys."""
     if isinstance(obj, dict):
         return tuple((k, _freeze(v)) for k, v in sorted(obj.items()))
     if isinstance(obj, list):
@@ -94,67 +98,14 @@ def _freeze(obj: Any) -> Any:
     return obj
 
 
-def _unfreeze(obj: Any) -> Any:
-    """Convert canonical frozen tuples back into plain dicts/lists for image_engine stages."""
-    if isinstance(obj, dict):
-        return {k: _unfreeze(v) for k, v in obj.items()}
-    if isinstance(obj, tuple):
-        if obj and all(isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str) for item in obj):
-            return {k: _unfreeze(v) for k, v in obj}
-        return [_unfreeze(v) for v in obj]
-    return obj
-
-
-@st.cache_data(max_entries=16, show_spinner=False)
-def decode_image_cached(file_bytes: bytes) -> np.ndarray:
-    """Decode raw bytes once into a full-resolution float32 (H, W, 3) RGB array in [0, 1]."""
-    return decode_image_float32(file_bytes)
-
-
-@st.cache_data(max_entries=16, show_spinner=False)
-def apply_light_and_curves_cached(
-    arr: np.ndarray,
-    light_params: Any,
-    curve_params: Any,
-) -> np.ndarray:
-    """Cached Stage 1: Full-resolution Light and Tone Curve processing."""
-    return apply_light_and_curves(arr, _unfreeze(light_params), _unfreeze(curve_params))
-
-
-@st.cache_data(max_entries=16, show_spinner=False)
-def apply_color_and_grading_cached(
-    arr: np.ndarray,
-    color_params: Any,
-    grading_params: Any,
-) -> np.ndarray:
-    """Cached Stage 2: Full-resolution White Balance, Saturation, HSL Mixer, and Color Grading."""
-    return apply_color_and_grading(arr, _unfreeze(color_params), _unfreeze(grading_params))
-
-
-@st.cache_data(max_entries=16, show_spinner=False)
-def apply_detail_and_geometry_cached(
-    arr: np.ndarray,
-    detail_params: Any,
-    geometry_params: Any,
-) -> np.ndarray:
-    """Cached Stage 3: Full-resolution Geometry and Detail & Optics processing."""
-    return apply_detail_and_geometry(arr, _unfreeze(detail_params), _unfreeze(geometry_params))
-
-
-@st.cache_data(max_entries=16, show_spinner=False)
-def apply_geometry_cached(arr: np.ndarray, geometry_params: Any) -> np.ndarray:
-    """Cached geometry-only pass for aligned Original / Split comparisons."""
-    return apply_geometry(arr, _unfreeze(geometry_params))
-
-
-@st.cache_data(max_entries=16, show_spinner=False)
+@st.cache_data(max_entries=64, show_spinner=False)
 def cached_curve_lut(points_key: Tuple[Tuple[int, int], ...]) -> np.ndarray:
-    """Cache smooth PCHIP tone-curve LUT generation."""
+    """Cache lightweight smooth PCHIP tone-curve LUT generation."""
     return build_curve_lut([list(pt) for pt in points_key], lut_size=256)
 
 
 def _generate_fallback_sample_bytes() -> bytes:
-    """Create a rich synthetic test chart if no sample photographs are bundled."""
+    """Create a synthetic test chart if no sample photographs are bundled."""
     w, h = 1200, 800
     x = np.linspace(0, 1, w, dtype=np.float32)[None, :]
     y = np.linspace(0, 1, h, dtype=np.float32)[:, None]
@@ -185,6 +136,8 @@ def _init_session_state() -> None:
         st.session_state.widget_version = 0
     if "active_preset" not in st.session_state:
         st.session_state.active_preset = "Default (Reset)"
+    if "active_panel" not in st.session_state:
+        st.session_state.active_panel = "Light"
     if "compare_mode" not in st.session_state:
         st.session_state.compare_mode = "Edited"
     if "split_pos" not in st.session_state:
@@ -197,6 +150,8 @@ def _init_session_state() -> None:
         st.session_state.custom_presets = {}
     if "preset_import_note" not in st.session_state:
         st.session_state.preset_import_note = None
+    if "preview_stage_cache" not in st.session_state:
+        st.session_state.preview_stage_cache = {}
 
 
 def _bump_widgets() -> None:
@@ -211,25 +166,59 @@ def _reset_all() -> None:
     _bump_widgets()
 
 
-def _run_staged_pipeline(image_bytes: bytes, state: Dict[str, Any]) -> Tuple[np.ndarray, np.ndarray]:
-    """Run the full-resolution 4-stage cached pipeline and return (base_float, edited_float)."""
-    base_float = decode_image_cached(image_bytes)
-    stage1 = apply_light_and_curves_cached(
-        base_float,
-        _freeze(state.get("light", {})),
-        _freeze(state.get("tone_curve", {})),
-    )
-    stage2 = apply_color_and_grading_cached(
-        stage1,
-        _freeze(state.get("color", {})),
-        _freeze(state.get("color_grading", {})),
-    )
-    edited_float = apply_detail_and_geometry_cached(
-        stage2,
-        _freeze(state.get("detail", {})),
-        _freeze(state.get("geometry", {})),
-    )
-    return base_float, edited_float
+def _run_preview_staged(
+    state: Dict[str, Any],
+    need_orig_aligned: bool = False,
+) -> Tuple[np.ndarray, Dict[str, np.ndarray], np.ndarray | None]:
+    """Run incremental staged processing strictly on the 1280px preview stored in session_state."""
+    preview_base: np.ndarray = st.session_state["preview_base"]
+    cache: Dict[str, Any] = st.session_state.setdefault("preview_stage_cache", {})
+
+    k1 = (_freeze(state.get("light", {})), _freeze(state.get("tone_curve", {})))
+    if cache.get("k1") != k1:
+        cache["s1"] = apply_light_and_curves(
+            preview_base,
+            state.get("light", {}),
+            state.get("tone_curve", {}),
+        )
+        cache["k1"] = k1
+        cache["k2"] = None
+        cache["k3"] = None
+
+    k2 = (k1, _freeze(state.get("color", {})), _freeze(state.get("color_grading", {})))
+    if cache.get("k2") != k2:
+        cache["s2"] = apply_color_and_grading(
+            cache["s1"],
+            state.get("color", {}),
+            state.get("color_grading", {}),
+        )
+        cache["k2"] = k2
+        cache["k3"] = None
+
+    k3 = (k2, _freeze(state.get("detail", {})), _freeze(state.get("geometry", {})))
+    if cache.get("k3") != k3:
+        edited_flt = apply_detail_and_geometry(
+            cache["s2"],
+            state.get("detail", {}),
+            state.get("geometry", {}),
+        )
+        edited_u8 = float32_to_uint8(edited_flt)
+        del edited_flt
+        cache["edited_u8"] = edited_u8
+        cache["hist"] = compute_histogram(edited_u8, bins=256)
+        cache["k3"] = k3
+
+    orig_geom_u8: np.ndarray | None = None
+    if need_orig_aligned:
+        kg = _freeze(state.get("geometry", {}))
+        if cache.get("kg") != kg:
+            cache["orig_geom_u8"] = float32_to_uint8(
+                apply_geometry(preview_base, state.get("geometry", {}))
+            )
+            cache["kg"] = kg
+        orig_geom_u8 = cache["orig_geom_u8"]
+
+    return cache["edited_u8"], cache["hist"], orig_geom_u8
 
 
 def _render_histogram_svg(hist: Dict[str, np.ndarray]) -> str:
@@ -338,57 +327,342 @@ def _slider_with_reset(
             st.rerun(scope="fragment")
 
 
-@st.fragment
-def _darkroom_workspace(image_bytes: bytes, source_name: str) -> None:
-    """Isolated fragment for preview, live histogram, and scrollable editing controls."""
+def _render_active_panel(active_panel: str, state: Dict[str, Any], source_name: str) -> None:
+    """Render only the selected editing panel so inactive panels impose zero rerun overhead."""
     defaults = get_default_edit_state()
-    state = st.session_state.edit_state
     ver = st.session_state.widget_version
 
-    base_float, edited_float = _run_staged_pipeline(image_bytes, state)
-    edited_u8 = float32_to_uint8(edited_float)
-    hist_data = compute_histogram(edited_u8, bins=256)
+    if active_panel == "Light":
+        _slider_with_reset("Exposure (EV)", "light", "exposure", -5.0, 5.0, defaults["light"]["exposure"], 0.05, "%.2f")
+        _slider_with_reset("Contrast", "light", "contrast", -100, 100, defaults["light"]["contrast"], 1)
+        _slider_with_reset("Highlights", "light", "highlights", -100, 100, defaults["light"]["highlights"], 1)
+        _slider_with_reset("Shadows", "light", "shadows", -100, 100, defaults["light"]["shadows"], 1)
+        _slider_with_reset("Whites", "light", "whites", -100, 100, defaults["light"]["whites"], 1)
+        _slider_with_reset("Blacks", "light", "blacks", -100, 100, defaults["light"]["blacks"], 1)
+        _slider_with_reset("Gamma", "light", "gamma", 0.25, 2.50, defaults["light"]["gamma"], 0.02, "%.2f")
 
-    # --- Two-Column Main Workspace: Stationary Canvas (Left) + Scrollable Controls (Right) ---
+    elif active_panel == "Color":
+        _slider_with_reset("Temperature", "color", "temperature", -100, 100, defaults["color"]["temperature"], 1)
+        _slider_with_reset("Tint", "color", "tint", -100, 100, defaults["color"]["tint"], 1)
+        _slider_with_reset("Vibrance", "color", "vibrance", -100, 100, defaults["color"]["vibrance"], 1)
+        _slider_with_reset("Saturation", "color", "saturation", -100, 100, defaults["color"]["saturation"], 1)
+
+        st.markdown("---")
+        st.markdown("**Color Mixer (HSL)**")
+        band = st.selectbox(
+            "Target Color Band",
+            list(HSL_BANDS),
+            index=list(HSL_BANDS).index(st.session_state.active_hsl_band),
+            key=f"hsl_band_sel_{ver}",
+        )
+        st.session_state.active_hsl_band = band
+
+        band_cfg = state["color"]["hsl"][band]
+        band_cfg["hue"] = st.slider(
+            f"{band} Hue",
+            -50,
+            50,
+            int(band_cfg["hue"]),
+            key=f"hsl_{band}_h_{ver}",
+        )
+        band_cfg["saturation"] = st.slider(
+            f"{band} Saturation",
+            -100,
+            100,
+            int(band_cfg["saturation"]),
+            key=f"hsl_{band}_s_{ver}",
+        )
+        band_cfg["luminance"] = st.slider(
+            f"{band} Luminance",
+            -100,
+            100,
+            int(band_cfg["luminance"]),
+            key=f"hsl_{band}_l_{ver}",
+        )
+        if st.button(f"Reset {band} Band", key=f"rst_band_{band}_{ver}"):
+            state["color"]["hsl"][band] = {"hue": 0, "saturation": 0, "luminance": 0}
+            _bump_widgets()
+            st.rerun(scope="fragment")
+
+    elif active_panel == "Curve":
+        channels = ["rgb", "red", "green", "blue"]
+        ch = st.radio(
+            "Channel",
+            channels,
+            index=channels.index(st.session_state.active_curve_channel),
+            format_func=lambda c: {"rgb": "RGB", "red": "Red", "green": "Green", "blue": "Blue"}[c],
+            horizontal=True,
+            key=f"curve_ch_{ver}",
+        )
+        st.session_state.active_curve_channel = ch
+
+        preset_shape = st.selectbox(
+            "Curve Shape Preset",
+            ["Custom"] + list(CURVE_PRESETS.keys()),
+            index=0,
+            key=f"curve_shape_{ch}_{ver}",
+        )
+        if preset_shape != "Custom":
+            state["tone_curve"][ch] = copy.deepcopy(CURVE_PRESETS[preset_shape])
+            state["tone_curve"]["preset"] = preset_shape
+            _bump_widgets()
+            st.rerun(scope="fragment")
+
+        pts = state["tone_curve"][ch]
+        st.markdown(_render_curve_svg(pts, ch), unsafe_allow_html=True)
+
+        default_labels = ["Black Pt", "Shadows", "Midtones", "Highlights", "White Pt"]
+        for idx, pt in enumerate(pts):
+            lbl = (
+                f"{default_labels[idx]} (x={pt[0]})"
+                if len(pts) == 5
+                else f"Node {idx + 1} (x={pt[0]})"
+            )
+            pt[1] = st.slider(
+                lbl,
+                min_value=0,
+                max_value=255,
+                value=int(pt[1]),
+                key=f"curve_pt_{ch}_{idx}_{ver}",
+            )
+
+        if st.button(f"Reset {ch.upper()} Curve", key=f"rst_curve_{ch}_{ver}"):
+            state["tone_curve"][ch] = copy.deepcopy(CURVE_PRESETS["Linear"])
+            _bump_widgets()
+            st.rerun(scope="fragment")
+
+    elif active_panel == "Grading":
+        for zone_key, zone_label in (("shadows", "Shadows"), ("midtones", "Midtones"), ("highlights", "Highlights")):
+            with st.expander(zone_label, expanded=(zone_key == "shadows")):
+                z = state["color_grading"][zone_key]
+                z["hue"] = st.slider("Hue (°)", 0, 360, int(z["hue"]), key=f"cg_{zone_key}_h_{ver}")
+                z["saturation"] = st.slider("Saturation", 0, 100, int(z["saturation"]), key=f"cg_{zone_key}_s_{ver}")
+                z["luminance"] = st.slider("Luminance", -50, 50, int(z["luminance"]), key=f"cg_{zone_key}_l_{ver}")
+
+        state["color_grading"]["blending"] = st.slider(
+            "Blending", 0, 100, int(state["color_grading"]["blending"]), key=f"cg_blend_{ver}"
+        )
+        state["color_grading"]["balance"] = st.slider(
+            "Balance (Shadows ↔ Highlights)", -100, 100, int(state["color_grading"]["balance"]), key=f"cg_bal_{ver}"
+        )
+
+    elif active_panel == "Detail":
+        _slider_with_reset("Sharpening Amount", "detail", "sharpen_amount", 0, 150, 0, 1)
+        _slider_with_reset("Sharpening Radius", "detail", "sharpen_radius", 0.5, 3.0, 1.2, 0.1, "%.1f")
+        _slider_with_reset("Denoise / Smooth", "detail", "denoise", 0, 100, 0, 1)
+        st.markdown("---")
+        _slider_with_reset("Vignette Amount", "detail", "vignette_amount", -100, 100, 0, 1)
+        _slider_with_reset("Vignette Midpoint", "detail", "vignette_midpoint", 0, 100, 50, 1)
+        _slider_with_reset("Vignette Roundness", "detail", "vignette_roundness", -100, 100, 0, 1)
+        st.markdown("---")
+        _slider_with_reset("Film Grain Amount", "detail", "grain_amount", 0, 100, 0, 1)
+        _slider_with_reset("Grain Size", "detail", "grain_size", 1.0, 3.0, 1.4, 0.1, "%.1f")
+
+    elif active_panel == "Geometry":
+        g = state["geometry"]
+        rot_c1, rot_c2, flip_c1, flip_c2 = st.columns(4)
+        with rot_c1:
+            if st.button("⟲ 90°", use_container_width=True):
+                g["rotate_90"] = (g["rotate_90"] - 90) % 360
+                st.rerun(scope="fragment")
+        with rot_c2:
+            if st.button("⟳ 90°", use_container_width=True):
+                g["rotate_90"] = (g["rotate_90"] + 90) % 360
+                st.rerun(scope="fragment")
+        with flip_c1:
+            if st.button("Flip H", use_container_width=True):
+                g["flip_h"] = not g["flip_h"]
+                st.rerun(scope="fragment")
+        with flip_c2:
+            if st.button("Flip V", use_container_width=True):
+                g["flip_v"] = not g["flip_v"]
+                st.rerun(scope="fragment")
+
+        _slider_with_reset("Straighten (°)", "geometry", "straighten", -45.0, 45.0, 0.0, 0.5, "%.1f°")
+
+        crop_options = list(CROP_RATIOS.keys())
+        g["crop_ratio"] = st.selectbox(
+            "Aspect Crop",
+            crop_options,
+            index=crop_options.index(g.get("crop_ratio", "Original")),
+            key=f"geom_crop_{ver}",
+        )
+
+    elif active_panel == "Presets":
+        st.markdown("**Upload Lightroom Preset (.xmp / .lrtemplate)**")
+        uploaded_lr_presets = st.file_uploader(
+            "Import Adobe Lightroom Preset(s)",
+            type=["xmp", "lrtemplate"],
+            accept_multiple_files=True,
+            key="lr_preset_uploader",
+            help="Supports Lightroom .xmp and legacy .lrtemplate develop presets.",
+        )
+        if uploaded_lr_presets:
+            for lr_file in uploaded_lr_presets:
+                file_sig = f"{lr_file.name}:{lr_file.size}"
+                if file_sig not in st.session_state.get("processed_lr_files", set()):
+                    try:
+                        parsed_state, meta = parse_lightroom_preset(
+                            lr_file.getvalue(),
+                            filename=lr_file.name,
+                            preserve_geometry=True,
+                            current_state=state,
+                        )
+                        processed_set = st.session_state.get("processed_lr_files", set())
+                        processed_set.add(file_sig)
+                        st.session_state["processed_lr_files"] = processed_set
+                        if meta["mapped_count"] == 0:
+                            st.warning(
+                                f"{lr_file.name} had 0 supported Lightroom develop adjustments "
+                                "(it may rely only on a proprietary Camera Profile / LUT)."
+                            )
+                        else:
+                            p_label = meta["name"]
+                            st.session_state.custom_presets[p_label] = parsed_state
+                            st.session_state.edit_state = copy.deepcopy(parsed_state)
+                            st.session_state.active_preset = p_label
+                            st.session_state.preset_import_note = meta
+                            _bump_widgets()
+                            st.rerun(scope="fragment")
+                    except Exception as exc:
+                        st.error(f"Could not parse {lr_file.name}: {exc}")
+
+        if st.session_state.preset_import_note:
+            note = st.session_state.preset_import_note
+            msg = f"Applied **{note['name']}** ({note['mapped_count']} Lightroom adjustments mapped)."
+            if note["skipped_features"]:
+                msg += f" Skipped Adobe-only tags: {', '.join(note['skipped_features'])}."
+            st.caption(msg)
+
+        if st.session_state.custom_presets:
+            st.markdown("**Imported Lightroom Presets**")
+            for c_name in list(st.session_state.custom_presets.keys()):
+                if st.button(c_name, use_container_width=True, key=f"custom_lr_btn_{c_name}"):
+                    chosen = copy.deepcopy(st.session_state.custom_presets[c_name])
+                    chosen["geometry"] = copy.deepcopy(state["geometry"])
+                    st.session_state.edit_state = chosen
+                    st.session_state.active_preset = c_name
+                    _bump_widgets()
+                    st.rerun(scope="fragment")
+
+        st.markdown("---")
+        st.markdown("**Film & Look Presets**")
+        preset_names = list(FILM_PRESETS.keys())
+        for i in range(0, len(preset_names), 2):
+            p_cols = st.columns(2)
+            for j, p_name in enumerate(preset_names[i : i + 2]):
+                with p_cols[j]:
+                    if st.button(p_name, use_container_width=True, key=f"preset_btn_{p_name}"):
+                        st.session_state.edit_state = apply_preset(p_name, preserve_geometry=True, current_state=state)
+                        st.session_state.active_preset = p_name
+                        _bump_widgets()
+                        st.rerun(scope="fragment")
+
+        st.markdown("---")
+        st.markdown("**Edit Recipe (JSON)**")
+        recipe_str = recipe_to_json(state, st.session_state.active_preset)
+        st.download_button(
+            "Export Recipe (.json)",
+            data=recipe_str,
+            file_name=f"{source_name}_recipe.json",
+            mime="application/json",
+            use_container_width=True,
+        )
+        with st.expander("View / Copy / Load Recipe JSON"):
+            st.code(recipe_str, language="json")
+            uploaded_recipe = st.file_uploader("Upload Recipe JSON", type=["json"], key="recipe_upload")
+            pasted_recipe = st.text_area("Or paste Recipe JSON", height=120, key="recipe_paste")
+            if st.button("Apply Recipe", use_container_width=True):
+                raw_text = (
+                    uploaded_recipe.getvalue().decode("utf-8")
+                    if uploaded_recipe is not None
+                    else pasted_recipe
+                )
+                if raw_text.strip():
+                    try:
+                        st.session_state.edit_state = recipe_from_json(raw_text)
+                        st.session_state.active_preset = "Imported Recipe"
+                        _bump_widgets()
+                        st.rerun(scope="fragment")
+                    except Exception as exc:
+                        st.error(f"Invalid recipe JSON: {exc}")
+
+
+@st.fragment
+def _darkroom_workspace() -> None:
+    """Isolated fragment: syncs slider inputs first, then computes 1280px staged preview & histogram."""
+    state = st.session_state.edit_state
+    source_name: str = st.session_state.get("active_source_name", "sample_image")
+
     canvas_col, ctrl_col = st.columns([1.4, 1], gap="large")
+
+    # Render controls FIRST in Python so any slider move updates `state` on the SAME rerun
+    # before the preview image and histogram are computed.
+    with ctrl_col:
+        hist_slot = st.empty()
+
+        active_panel = st.radio(
+            "Editing Panel",
+            list(PANEL_NAMES),
+            horizontal=True,
+            label_visibility="collapsed",
+            index=list(PANEL_NAMES).index(st.session_state.active_panel),
+            key="active_panel_radio",
+        )
+        st.session_state.active_panel = active_panel
+
+        with st.container(height=580, border=False):
+            _render_active_panel(active_panel, state, source_name)
 
     with canvas_col:
         bar_l, bar_r = st.columns([0.78, 0.22], vertical_alignment="center")
         with bar_l:
             modes = ["Edited", "Split Wipe", "Side-by-Side", "Original"]
-            st.session_state.compare_mode = st.radio(
+            mode = st.radio(
                 "View Mode",
                 modes,
                 horizontal=True,
                 label_visibility="collapsed",
                 index=modes.index(st.session_state.compare_mode),
+                key="compare_mode_radio",
             )
+            st.session_state.compare_mode = mode
         with bar_r:
             if st.button("Reset All", use_container_width=True):
                 _reset_all()
                 st.rerun(scope="fragment")
 
-        if st.session_state.compare_mode == "Split Wipe":
+        if mode == "Split Wipe":
             st.session_state.split_pos = st.slider(
                 "Split Position (%)",
                 min_value=5,
                 max_value=95,
-                value=st.session_state.split_pos,
+                value=int(st.session_state.split_pos),
+                key="split_pos_slider",
             )
 
-        mode = st.session_state.compare_mode
+        edited_u8, hist_data, orig_geom_u8 = _run_preview_staged(
+            state,
+            need_orig_aligned=(mode != "Edited"),
+        )
+        hist_slot.markdown(_render_histogram_svg(hist_data), unsafe_allow_html=True)
+
         if mode == "Original":
-            orig_u8 = float32_to_uint8(apply_geometry_cached(base_float, _freeze(state.get("geometry", {}))))
-            st.image(orig_u8, channels="RGB", use_container_width=True, caption="Original (Full Resolution)")
+            st.image(orig_geom_u8, channels="RGB", use_container_width=True, caption="Original (Preview)")
         elif mode == "Side-by-Side":
-            orig_u8 = float32_to_uint8(apply_geometry_cached(base_float, _freeze(state.get("geometry", {}))))
             c_left, c_right = st.columns(2)
             with c_left:
-                st.image(orig_u8, channels="RGB", use_container_width=True, caption="Original")
+                st.image(orig_geom_u8, channels="RGB", use_container_width=True, caption="Original")
             with c_right:
                 st.image(edited_u8, channels="RGB", use_container_width=True, caption="Edited")
         elif mode == "Split Wipe":
-            split_img = make_split_comparison(base_float, edited_u8, state, float(st.session_state.split_pos))
+            split_img = make_split_comparison(
+                st.session_state["preview_base"],
+                edited_u8,
+                state,
+                float(st.session_state.split_pos),
+                orig_aligned=orig_geom_u8,
+            )
             st.image(
                 split_img,
                 channels="RGB",
@@ -397,273 +671,6 @@ def _darkroom_workspace(image_bytes: bytes, source_name: str) -> None:
             )
         else:
             st.image(edited_u8, channels="RGB", use_container_width=True)
-
-    with ctrl_col:
-        st.markdown(_render_histogram_svg(hist_data), unsafe_allow_html=True)
-
-        # Scrollable controls container keeps the left photo stationary while scrolling sliders
-        with st.container(height=600, border=False):
-            tabs = st.tabs(["Light", "Color", "Curve", "Grading", "Detail", "Geometry", "Presets"])
-
-            # 1. LIGHT
-            with tabs[0]:
-                _slider_with_reset("Exposure (EV)", "light", "exposure", -5.0, 5.0, defaults["light"]["exposure"], 0.05, "%.2f")
-                _slider_with_reset("Contrast", "light", "contrast", -100, 100, defaults["light"]["contrast"], 1)
-                _slider_with_reset("Highlights", "light", "highlights", -100, 100, defaults["light"]["highlights"], 1)
-                _slider_with_reset("Shadows", "light", "shadows", -100, 100, defaults["light"]["shadows"], 1)
-                _slider_with_reset("Whites", "light", "whites", -100, 100, defaults["light"]["whites"], 1)
-                _slider_with_reset("Blacks", "light", "blacks", -100, 100, defaults["light"]["blacks"], 1)
-                _slider_with_reset("Gamma", "light", "gamma", 0.25, 2.50, defaults["light"]["gamma"], 0.02, "%.2f")
-
-            # 2. COLOR & HSL MIXER
-            with tabs[1]:
-                _slider_with_reset("Temperature", "color", "temperature", -100, 100, defaults["color"]["temperature"], 1)
-                _slider_with_reset("Tint", "color", "tint", -100, 100, defaults["color"]["tint"], 1)
-                _slider_with_reset("Vibrance", "color", "vibrance", -100, 100, defaults["color"]["vibrance"], 1)
-                _slider_with_reset("Saturation", "color", "saturation", -100, 100, defaults["color"]["saturation"], 1)
-
-                st.markdown("---")
-                st.markdown("**Color Mixer (HSL)**")
-                band = st.selectbox(
-                    "Target Color Band",
-                    list(HSL_BANDS),
-                    index=list(HSL_BANDS).index(st.session_state.active_hsl_band),
-                    key=f"hsl_band_sel_{ver}",
-                )
-                st.session_state.active_hsl_band = band
-
-                band_cfg = state["color"]["hsl"][band]
-                band_cfg["hue"] = st.slider(
-                    f"{band} Hue",
-                    -50,
-                    50,
-                    int(band_cfg["hue"]),
-                    key=f"hsl_{band}_h_{ver}",
-                )
-                band_cfg["saturation"] = st.slider(
-                    f"{band} Saturation",
-                    -100,
-                    100,
-                    int(band_cfg["saturation"]),
-                    key=f"hsl_{band}_s_{ver}",
-                )
-                band_cfg["luminance"] = st.slider(
-                    f"{band} Luminance",
-                    -100,
-                    100,
-                    int(band_cfg["luminance"]),
-                    key=f"hsl_{band}_l_{ver}",
-                )
-                if st.button(f"Reset {band} Band", key=f"rst_band_{band}_{ver}"):
-                    state["color"]["hsl"][band] = {"hue": 0, "saturation": 0, "luminance": 0}
-                    _bump_widgets()
-                    st.rerun(scope="fragment")
-
-            # 3. TONE CURVE
-            with tabs[2]:
-                ch = st.radio(
-                    "Channel",
-                    ["rgb", "red", "green", "blue"],
-                    format_func=lambda c: {"rgb": "RGB", "red": "Red", "green": "Green", "blue": "Blue"}[c],
-                    horizontal=True,
-                    key=f"curve_ch_{ver}",
-                )
-                st.session_state.active_curve_channel = ch
-
-                preset_shape = st.selectbox(
-                    "Curve Shape Preset",
-                    ["Custom"] + list(CURVE_PRESETS.keys()),
-                    index=0,
-                    key=f"curve_shape_{ch}_{ver}",
-                )
-                if preset_shape != "Custom":
-                    state["tone_curve"][ch] = copy.deepcopy(CURVE_PRESETS[preset_shape])
-                    state["tone_curve"]["preset"] = preset_shape
-                    _bump_widgets()
-                    st.rerun(scope="fragment")
-
-                pts = state["tone_curve"][ch]
-                st.markdown(_render_curve_svg(pts, ch), unsafe_allow_html=True)
-
-                default_labels = ["Black Pt", "Shadows", "Midtones", "Highlights", "White Pt"]
-                for idx, pt in enumerate(pts):
-                    lbl = (
-                        f"{default_labels[idx]} (x={pt[0]})"
-                        if len(pts) == 5
-                        else f"Node {idx + 1} (x={pt[0]})"
-                    )
-                    pt[1] = st.slider(
-                        lbl,
-                        min_value=0,
-                        max_value=255,
-                        value=int(pt[1]),
-                        key=f"curve_pt_{ch}_{idx}_{ver}",
-                    )
-
-                if st.button(f"Reset {ch.upper()} Curve", key=f"rst_curve_{ch}_{ver}"):
-                    state["tone_curve"][ch] = copy.deepcopy(CURVE_PRESETS["Linear"])
-                    _bump_widgets()
-                    st.rerun(scope="fragment")
-
-            # 4. COLOR GRADING (3-WAY)
-            with tabs[3]:
-                for zone_key, zone_label in (("shadows", "Shadows"), ("midtones", "Midtones"), ("highlights", "Highlights")):
-                    with st.expander(zone_label, expanded=(zone_key == "shadows")):
-                        z = state["color_grading"][zone_key]
-                        z["hue"] = st.slider("Hue (°)", 0, 360, int(z["hue"]), key=f"cg_{zone_key}_h_{ver}")
-                        z["saturation"] = st.slider("Saturation", 0, 100, int(z["saturation"]), key=f"cg_{zone_key}_s_{ver}")
-                        z["luminance"] = st.slider("Luminance", -50, 50, int(z["luminance"]), key=f"cg_{zone_key}_l_{ver}")
-
-                state["color_grading"]["blending"] = st.slider(
-                    "Blending", 0, 100, int(state["color_grading"]["blending"]), key=f"cg_blend_{ver}"
-                )
-                state["color_grading"]["balance"] = st.slider(
-                    "Balance (Shadows ↔ Highlights)", -100, 100, int(state["color_grading"]["balance"]), key=f"cg_bal_{ver}"
-                )
-
-            # 5. DETAIL & OPTICS
-            with tabs[4]:
-                _slider_with_reset("Sharpening Amount", "detail", "sharpen_amount", 0, 150, 0, 1)
-                _slider_with_reset("Sharpening Radius", "detail", "sharpen_radius", 0.5, 3.0, 1.2, 0.1, "%.1f")
-                _slider_with_reset("Denoise / Smooth", "detail", "denoise", 0, 100, 0, 1)
-                st.markdown("---")
-                _slider_with_reset("Vignette Amount", "detail", "vignette_amount", -100, 100, 0, 1)
-                _slider_with_reset("Vignette Midpoint", "detail", "vignette_midpoint", 0, 100, 50, 1)
-                _slider_with_reset("Vignette Roundness", "detail", "vignette_roundness", -100, 100, 0, 1)
-                st.markdown("---")
-                _slider_with_reset("Film Grain Amount", "detail", "grain_amount", 0, 100, 0, 1)
-                _slider_with_reset("Grain Size", "detail", "grain_size", 1.0, 3.0, 1.4, 0.1, "%.1f")
-
-            # 6. GEOMETRY
-            with tabs[5]:
-                g = state["geometry"]
-                rot_c1, rot_c2, flip_c1, flip_c2 = st.columns(4)
-                with rot_c1:
-                    if st.button("⟲ 90°", use_container_width=True):
-                        g["rotate_90"] = (g["rotate_90"] - 90) % 360
-                        st.rerun(scope="fragment")
-                with rot_c2:
-                    if st.button("⟳ 90°", use_container_width=True):
-                        g["rotate_90"] = (g["rotate_90"] + 90) % 360
-                        st.rerun(scope="fragment")
-                with flip_c1:
-                    if st.button("Flip H", use_container_width=True):
-                        g["flip_h"] = not g["flip_h"]
-                        st.rerun(scope="fragment")
-                with flip_c2:
-                    if st.button("Flip V", use_container_width=True):
-                        g["flip_v"] = not g["flip_v"]
-                        st.rerun(scope="fragment")
-
-                _slider_with_reset("Straighten (°)", "geometry", "straighten", -45.0, 45.0, 0.0, 0.5, "%.1f°")
-
-                crop_options = list(CROP_RATIOS.keys())
-                g["crop_ratio"] = st.selectbox(
-                    "Aspect Crop",
-                    crop_options,
-                    index=crop_options.index(g.get("crop_ratio", "Original")),
-                    key=f"geom_crop_{ver}",
-                )
-
-            # 7. PRESETS & RECIPE (JSON)
-            with tabs[6]:
-                st.markdown("**Upload Lightroom Preset (.xmp / .lrtemplate)**")
-                uploaded_lr_presets = st.file_uploader(
-                    "Import Adobe Lightroom Preset(s)",
-                    type=["xmp", "lrtemplate"],
-                    accept_multiple_files=True,
-                    key="lr_preset_uploader",
-                    help="Supports Lightroom .xmp and legacy .lrtemplate develop presets.",
-                )
-                if uploaded_lr_presets:
-                    for lr_file in uploaded_lr_presets:
-                        file_sig = f"{lr_file.name}:{lr_file.size}"
-                        if file_sig not in st.session_state.get("processed_lr_files", set()):
-                            try:
-                                parsed_state, meta = parse_lightroom_preset(
-                                    lr_file.getvalue(),
-                                    filename=lr_file.name,
-                                    preserve_geometry=True,
-                                    current_state=state,
-                                )
-                                processed_set = st.session_state.get("processed_lr_files", set())
-                                processed_set.add(file_sig)
-                                st.session_state["processed_lr_files"] = processed_set
-                                if meta["mapped_count"] == 0:
-                                    st.warning(
-                                        f"{lr_file.name} had 0 supported Lightroom develop adjustments "
-                                        "(it may rely only on a proprietary Camera Profile / LUT)."
-                                    )
-                                else:
-                                    p_label = meta["name"]
-                                    st.session_state.custom_presets[p_label] = parsed_state
-                                    st.session_state.edit_state = copy.deepcopy(parsed_state)
-                                    st.session_state.active_preset = p_label
-                                    st.session_state.preset_import_note = meta
-                                    _bump_widgets()
-                                    st.rerun(scope="fragment")
-                            except Exception as exc:
-                                st.error(f"Could not parse {lr_file.name}: {exc}")
-
-                if st.session_state.preset_import_note:
-                    note = st.session_state.preset_import_note
-                    msg = f"Applied **{note['name']}** ({note['mapped_count']} Lightroom adjustments mapped)."
-                    if note["skipped_features"]:
-                        msg += f" Skipped Adobe-only tags: {', '.join(note['skipped_features'])}."
-                    st.caption(msg)
-
-                if st.session_state.custom_presets:
-                    st.markdown("**Imported Lightroom Presets**")
-                    for c_name in list(st.session_state.custom_presets.keys()):
-                        if st.button(c_name, use_container_width=True, key=f"custom_lr_btn_{c_name}"):
-                            chosen = copy.deepcopy(st.session_state.custom_presets[c_name])
-                            chosen["geometry"] = copy.deepcopy(state["geometry"])
-                            st.session_state.edit_state = chosen
-                            st.session_state.active_preset = c_name
-                            _bump_widgets()
-                            st.rerun(scope="fragment")
-
-                st.markdown("---")
-                st.markdown("**Film & Look Presets**")
-                preset_names = list(FILM_PRESETS.keys())
-                for i in range(0, len(preset_names), 2):
-                    p_cols = st.columns(2)
-                    for j, p_name in enumerate(preset_names[i : i + 2]):
-                        with p_cols[j]:
-                            if st.button(p_name, use_container_width=True, key=f"preset_btn_{p_name}"):
-                                st.session_state.edit_state = apply_preset(p_name, preserve_geometry=True, current_state=state)
-                                st.session_state.active_preset = p_name
-                                _bump_widgets()
-                                st.rerun(scope="fragment")
-
-                st.markdown("---")
-                st.markdown("**Edit Recipe (JSON)**")
-                recipe_str = recipe_to_json(state, st.session_state.active_preset)
-                st.download_button(
-                    "Export Recipe (.json)",
-                    data=recipe_str,
-                    file_name=f"{source_name}_recipe.json",
-                    mime="application/json",
-                    use_container_width=True,
-                )
-                with st.expander("View / Copy / Load Recipe JSON"):
-                    st.code(recipe_str, language="json")
-                    uploaded_recipe = st.file_uploader("Upload Recipe JSON", type=["json"], key="recipe_upload")
-                    pasted_recipe = st.text_area("Or paste Recipe JSON", height=120, key="recipe_paste")
-                    if st.button("Apply Recipe", use_container_width=True):
-                        raw_text = (
-                            uploaded_recipe.getvalue().decode("utf-8")
-                            if uploaded_recipe is not None
-                            else pasted_recipe
-                        )
-                        if raw_text.strip():
-                            try:
-                                st.session_state.edit_state = recipe_from_json(raw_text)
-                                st.session_state.active_preset = "Imported Recipe"
-                                _bump_widgets()
-                                st.rerun(scope="fragment")
-                            except Exception as exc:
-                                st.error(f"Invalid recipe JSON: {exc}")
 
 
 def main() -> None:
@@ -677,15 +684,15 @@ def main() -> None:
     _inject_darkroom_css()
     _init_session_state()
 
-    # --- Sidebar: Source Image & Export (outside fragment so slider edits don't re-decode) ---
+    # --- Sidebar: Source Image & On-Demand Full-Res Export (outside fragment) ---
     with st.sidebar:
         st.markdown("### FLüXiS Darkroom")
-        st.caption("Full-resolution non-destructive darkroom pipeline")
+        st.caption("Dual-resolution darkroom: 1280px live preview · full-res export")
 
         uploaded = st.file_uploader(
             "Upload photograph",
             type=["jpg", "jpeg", "png", "webp", "tiff", "tif"],
-            help="Full-resolution staged caching avoids redundant recomputation on slider changes.",
+            help="Edits run in real time on a 1280px preview; exports render at original resolution.",
         )
 
         samples = _discover_samples()
@@ -703,15 +710,25 @@ def main() -> None:
         else:
             selected_bytes = _generate_fallback_sample_bytes()
 
-        image_sig = f"{source_name}:{len(selected_bytes)}"
-        if st.session_state.get("active_image_sig") != image_sig:
-            st.session_state["active_image_sig"] = image_sig
-            st.session_state.pop("export_ready", None)
+        digest = hashlib.blake2b(selected_bytes, digest_size=16).hexdigest()
+        image_sig = f"{source_name}:{len(selected_bytes)}:{digest}"
 
-        full_float = decode_image_cached(selected_bytes)
-        fh, fw = full_float.shape[:2]
+        if st.session_state.get("active_image_sig") != image_sig:
+            orig_w, orig_h = get_image_dimensions(selected_bytes)
+            preview_base = decode_preview_float32(selected_bytes, max_edge=PREVIEW_MAX_EDGE)
+            st.session_state["active_image_sig"] = image_sig
+            st.session_state["active_image_bytes"] = selected_bytes
+            st.session_state["active_source_name"] = source_name
+            st.session_state["orig_dims"] = (orig_w, orig_h)
+            st.session_state["preview_base"] = preview_base
+            st.session_state["preview_stage_cache"] = {}
+            st.session_state.pop("export_ready", None)
+            gc.collect()
+
+        orig_w, orig_h = st.session_state["orig_dims"]
+        ph, pw = st.session_state["preview_base"].shape[:2]
         st.markdown(
-            f'<div class="meta-line">Full Resolution: {fw} × {fh} px</div>',
+            f'<div class="meta-line">Original: {orig_w} × {orig_h} px<br/>Live Preview: {pw} × {ph} px</div>',
             unsafe_allow_html=True,
         )
 
@@ -720,14 +737,26 @@ def main() -> None:
         exp_fmt = st.selectbox("Format", ["JPEG", "PNG", "WEBP", "TIFF"])
         exp_quality = st.slider("Quality", 50, 100, 92, disabled=(exp_fmt in ("PNG", "TIFF")))
 
+        current_state_sig = (_freeze(st.session_state.edit_state), exp_fmt, exp_quality, image_sig)
         if st.button("Prepare Full-Res Export", type="primary", use_container_width=True):
-            with st.spinner("Encoding full-resolution export..."):
-                _, rendered_float = _run_staged_pipeline(selected_bytes, st.session_state.edit_state)
-                payload, mime, ext = encode_export_image(rendered_float, fmt=exp_fmt, quality=exp_quality)
-                st.session_state["export_ready"] = (payload, mime, f"{source_name}_edited.{ext}")
+            with st.spinner(f"Rendering {orig_w} × {orig_h} px full-resolution export..."):
+                full_base = decode_image_float32(st.session_state["active_image_bytes"])
+                rendered_full = process_image_float32_lowmem(full_base, st.session_state.edit_state)
+                del full_base
+                payload, mime, ext = encode_export_image(rendered_full, fmt=exp_fmt, quality=exp_quality)
+                del rendered_full
+                gc.collect()
+                st.session_state["export_ready"] = (
+                    current_state_sig,
+                    payload,
+                    mime,
+                    f"{source_name}_edited.{ext}",
+                )
 
         if "export_ready" in st.session_state:
-            payload, mime, filename = st.session_state["export_ready"]
+            exp_sig, payload, mime, filename = st.session_state["export_ready"]
+            if exp_sig != current_state_sig:
+                st.caption("Adjustments changed since last export render — click **Prepare Full-Res Export** to update.")
             st.download_button(
                 label=f"Download {filename}",
                 data=payload,
@@ -736,7 +765,7 @@ def main() -> None:
                 use_container_width=True,
             )
 
-    _darkroom_workspace(selected_bytes, source_name)
+    _darkroom_workspace()
 
 
 if __name__ == "__main__":

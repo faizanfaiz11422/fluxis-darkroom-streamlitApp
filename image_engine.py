@@ -51,13 +51,43 @@ def float32_to_uint8(arr: np.ndarray) -> UInt8Image:
     return np.ascontiguousarray(np.clip(np.rint(flt * 255.0), 0.0, 255.0).astype(np.uint8))
 
 
+def get_image_dimensions(image_bytes: bytes) -> Tuple[int, int]:
+    """Read EXIF-oriented (width, height) from image bytes without allocating full pixel buffers."""
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        w, h = img.size
+        try:
+            exif = img.getexif()
+            orientation = exif.get(274, 1) if exif else 1
+            if orientation in (5, 6, 7, 8):
+                return h, w
+        except Exception:
+            pass
+        return w, h
+
+
+def decode_preview_float32(image_bytes: bytes, max_edge: int = 1280) -> FloatImage:
+    """Decode raw bytes directly into a downscaled float32 (H, W, 3) preview with longest edge <= max_edge."""
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        if img.format == "JPEG":
+            try:
+                img.draft("RGB", (max_edge * 2, max_edge * 2))
+            except Exception:
+                pass
+        oriented = ImageOps.exif_transpose(img)
+        if max(oriented.size) > max_edge:
+            oriented.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+        rgb = oriented if oriented.mode == "RGB" else oriented.convert("RGB")
+        uint8_arr = np.asarray(rgb, dtype=np.uint8)
+        return np.ascontiguousarray(uint8_arr.astype(np.float32) * np.float32(1.0 / 255.0), dtype=np.float32)
+
+
 def decode_image_float32(image_bytes: bytes) -> FloatImage:
     """Decode raw image bytes with EXIF orientation into a full-resolution float32 (H, W, 3) array."""
     with Image.open(io.BytesIO(image_bytes)) as img:
         oriented = ImageOps.exif_transpose(img)
-        rgb = oriented.convert("RGB")
+        rgb = oriented if oriented.mode == "RGB" else oriented.convert("RGB")
         uint8_arr = np.asarray(rgb, dtype=np.uint8)
-        return np.ascontiguousarray(uint8_arr.astype(np.float32) / 255.0, dtype=np.float32)
+        return np.ascontiguousarray(uint8_arr.astype(np.float32) * np.float32(1.0 / 255.0), dtype=np.float32)
 
 
 def decode_image_bytes(image_bytes: bytes) -> UInt8Image:
@@ -134,9 +164,18 @@ def _compute_luminance(img: FloatImage) -> FloatImage:
 
 def apply_geometry(img: np.ndarray, geom: Dict[str, Any]) -> FloatImage:
     """Apply 90-degree rotation, flips, fine straightening, and aspect crop on float32 (H, W, 3)."""
+    rot90 = int(geom.get("rotate_90", 0)) % 360
+    flip_h = bool(geom.get("flip_h", False))
+    flip_v = bool(geom.get("flip_v", False))
+    straighten = float(geom.get("straighten", 0.0))
+    ratio_key = str(geom.get("crop_ratio", "Original"))
+    ratio = CROP_RATIOS.get(ratio_key)
+
+    if rot90 == 0 and not flip_h and not flip_v and abs(straighten) <= 0.05 and ratio is None:
+        return ensure_rgb_float32(img)
+
     out = ensure_rgb_float32(img)
 
-    rot90 = int(geom.get("rotate_90", 0)) % 360
     if rot90 == 90:
         out = np.rot90(out, k=3)
     elif rot90 == 180:
@@ -144,12 +183,11 @@ def apply_geometry(img: np.ndarray, geom: Dict[str, Any]) -> FloatImage:
     elif rot90 == 270:
         out = np.rot90(out, k=1)
 
-    if geom.get("flip_h", False):
+    if flip_h:
         out = np.fliplr(out)
-    if geom.get("flip_v", False):
+    if flip_v:
         out = np.flipud(out)
 
-    straighten = float(geom.get("straighten", 0.0))
     if abs(straighten) > 0.05:
         h, w = out.shape[:2]
         if w > 1 and h > 1:
@@ -168,8 +206,6 @@ def apply_geometry(img: np.ndarray, geom: Dict[str, Any]) -> FloatImage:
                 borderMode=cv2.BORDER_REFLECT_101,
             )
 
-    ratio_key = str(geom.get("crop_ratio", "Original"))
-    ratio = CROP_RATIOS.get(ratio_key)
     if ratio is not None:
         rw, rh = ratio
         h, w = out.shape[:2]
@@ -189,93 +225,131 @@ def apply_geometry(img: np.ndarray, geom: Dict[str, Any]) -> FloatImage:
 
 def _apply_light(img: FloatImage, light: Dict[str, Any]) -> FloatImage:
     """Apply Exposure, Gamma, Blacks/Whites, Highlights/Shadows, and Contrast cleanly in float32."""
-    out = ensure_rgb_float32(img)
-
-    # 1. Exposure in EV stops with smooth filmic highlight shoulder
     ev = float(light.get("exposure", 0.0))
-    if abs(ev) > 1e-4:
-        gain = float(2.0 ** ev)
-        scaled = out * gain
-        if gain > 1.0:
-            over = np.maximum(scaled - 0.85, 0.0)
-            out = np.where(scaled > 0.85, 0.85 + over / (1.0 + over * 1.4), scaled)
-        else:
-            out = scaled
-        out = np.clip(out, 0.0, 1.0).astype(np.float32)
-
-    # 2. Gamma
     gamma = float(light.get("gamma", 1.0))
-    if abs(gamma - 1.0) > 1e-3:
-        inv_gamma = float(1.0 / np.clip(gamma, 0.15, 4.0))
-        out = np.power(np.clip(out, 0.0, 1.0), inv_gamma, dtype=np.float32)
-
-    # 3. Whites & Blacks (endpoint stretch)
     whites = float(light.get("whites", 0.0)) / 100.0
     blacks = float(light.get("blacks", 0.0)) / 100.0
-    if abs(whites) > 1e-4 or abs(blacks) > 1e-4:
-        black_pt = -blacks * 0.14
-        white_pt = 1.0 - whites * 0.16
-        denom = max(white_pt - black_pt, 0.1)
-        out = np.clip((out - black_pt) / denom, 0.0, 1.0).astype(np.float32)
-
-    # 4. Shadows lift & Highlights recovery via strictly 2D (H, W) luminance masks
     shadows = float(light.get("shadows", 0.0)) / 100.0
     highlights = float(light.get("highlights", 0.0)) / 100.0
+    contrast = float(light.get("contrast", 0.0)) / 100.0
+
+    if (
+        abs(ev) <= 1e-4
+        and abs(gamma - 1.0) <= 1e-3
+        and abs(whites) <= 1e-4
+        and abs(blacks) <= 1e-4
+        and abs(shadows) <= 1e-4
+        and abs(highlights) <= 1e-4
+        and abs(contrast) <= 1e-4
+    ):
+        return ensure_rgb_float32(img)
+
+    out = ensure_rgb_float32(img).copy()
+
+    # 1. Exposure in EV stops with smooth filmic highlight shoulder
+    if abs(ev) > 1e-4:
+        gain = np.float32(2.0 ** ev)
+        out *= gain
+        if gain > 1.0:
+            over_mask = out > 0.85
+            if np.any(over_mask):
+                over = out[over_mask] - np.float32(0.85)
+                out[over_mask] = np.float32(0.85) + over / (np.float32(1.0) + over * np.float32(1.4))
+            del over_mask
+        np.clip(out, 0.0, 1.0, out=out)
+
+    # 2. Gamma
+    if abs(gamma - 1.0) > 1e-3:
+        inv_gamma = np.float32(1.0 / np.clip(gamma, 0.15, 4.0))
+        np.power(out, inv_gamma, out=out)
+
+    # 3. Whites & Blacks (endpoint stretch)
+    if abs(whites) > 1e-4 or abs(blacks) > 1e-4:
+        black_pt = np.float32(-blacks * 0.14)
+        white_pt = np.float32(1.0 - whites * 0.16)
+        inv_denom = np.float32(1.0 / max(float(white_pt - black_pt), 0.1))
+        out -= black_pt
+        out *= inv_denom
+        np.clip(out, 0.0, 1.0, out=out)
+
+    # 4. Shadows lift & Highlights recovery via strictly 2D (H, W) luminance masks
     if abs(shadows) > 1e-4 or abs(highlights) > 1e-4:
         lum = _compute_luminance(out)  # (H, W)
         shadow_mask = np.power(np.clip(1.0 - lum, 0.0, 1.0), 2.2, dtype=np.float32)
         highlight_mask = np.power(np.clip(lum, 0.0, 1.0), 2.2, dtype=np.float32)
 
         delta = (shadows * 0.42 * shadow_mask + highlights * 0.42 * highlight_mask).astype(np.float32)
+        del shadow_mask, highlight_mask
+
         lum_safe = np.maximum(lum, 1e-4).astype(np.float32)
         ratio = np.clip((lum + delta) / lum_safe, 0.0, 4.0).astype(np.float32)
+        del lum_safe
 
         near_black = lum < 0.02  # (H, W)
+        del lum
         blend_ratio = np.where(near_black, 1.0, ratio).astype(np.float32)  # (H, W)
         shadow_lift = np.where(near_black, delta, 0.0).astype(np.float32)  # (H, W)
-        out = np.clip(
-            out * blend_ratio[:, :, None] + shadow_lift[:, :, None],
-            0.0,
-            1.0,
-        ).astype(np.float32)
+        del near_black, ratio, delta
+
+        out *= blend_ratio[:, :, None]
+        out += shadow_lift[:, :, None]
+        np.clip(out, 0.0, 1.0, out=out)
 
     # 5. Contrast around mid-gray pivot (0.5)
-    contrast = float(light.get("contrast", 0.0)) / 100.0
     if abs(contrast) > 1e-4:
-        factor = 1.0 + contrast * 0.65 if contrast >= 0 else 1.0 / max(1.0 - contrast * 0.85, 0.1)
-        out = np.clip((out - 0.5) * factor + 0.5, 0.0, 1.0).astype(np.float32)
+        factor = np.float32(1.0 + contrast * 0.65 if contrast >= 0 else 1.0 / max(1.0 - contrast * 0.85, 0.1))
+        out -= np.float32(0.5)
+        out *= factor
+        out += np.float32(0.5)
+        np.clip(out, 0.0, 1.0, out=out)
 
     return np.ascontiguousarray(out, dtype=np.float32)
 
 
 def _apply_tone_curve(img: FloatImage, curve_cfg: Dict[str, Any]) -> FloatImage:
     """Apply smooth PCHIP Tone Curve LUTs for Master RGB and individual R, G, B channels."""
+    rgb_pts = curve_cfg.get("rgb", [[0, 0], [255, 255]])
+    r_pts = curve_cfg.get("red", [[0, 0], [255, 255]])
+    g_pts = curve_cfg.get("green", [[0, 0], [255, 255]])
+    b_pts = curve_cfg.get("blue", [[0, 0], [255, 255]])
+
+    rgb_id = _is_identity_curve(rgb_pts)
+    ch_pts = (("red", r_pts, _is_identity_curve(r_pts)), ("green", g_pts, _is_identity_curve(g_pts)), ("blue", b_pts, _is_identity_curve(b_pts)))
+    if rgb_id and all(is_id for _, _, is_id in ch_pts):
+        return ensure_rgb_float32(img)
+
     out = ensure_rgb_float32(img).copy()
     lut_size = 1024
     max_idx = lut_size - 1
 
-    rgb_pts = curve_cfg.get("rgb", [[0, 0], [255, 255]])
-    if not _is_identity_curve(rgb_pts):
+    if not rgb_id:
         master_lut = build_curve_lut(rgb_pts, lut_size=lut_size)
         idx = np.clip(np.rint(out * max_idx).astype(np.int32), 0, max_idx)
         out = master_lut[idx]
+        del idx
 
-    for ch_idx, key in enumerate(("red", "green", "blue")):
-        pts = curve_cfg.get(key, [[0, 0], [255, 255]])
-        if not _is_identity_curve(pts):
+    for ch_idx, (_, pts, is_id) in enumerate(ch_pts):
+        if not is_id:
             ch_lut = build_curve_lut(pts, lut_size=lut_size)
             idx = np.clip(np.rint(out[:, :, ch_idx] * max_idx).astype(np.int32), 0, max_idx)
             out[:, :, ch_idx] = ch_lut[idx]
 
-    return np.ascontiguousarray(np.clip(out, 0.0, 1.0), dtype=np.float32)
+    np.clip(out, 0.0, 1.0, out=out)
+    return np.ascontiguousarray(out, dtype=np.float32)
 
 
 def _apply_white_balance_and_saturation(img: FloatImage, color: Dict[str, Any]) -> FloatImage:
     """Apply White Balance (Temperature & Tint), Vibrance, and Saturation."""
-    out = ensure_rgb_float32(img).copy()
-
     temp = float(color.get("temperature", 0.0)) / 100.0
     tint = float(color.get("tint", 0.0)) / 100.0
+    vibrance = float(color.get("vibrance", 0.0)) / 100.0
+    saturation = float(color.get("saturation", 0.0)) / 100.0
+
+    if abs(temp) <= 1e-4 and abs(tint) <= 1e-4 and abs(vibrance) <= 1e-4 and abs(saturation) <= 1e-4:
+        return ensure_rgb_float32(img)
+
+    out = ensure_rgb_float32(img).copy()
+
     if abs(temp) > 1e-4 or abs(tint) > 1e-4:
         r_mult = 1.0 + temp * 0.24 + tint * 0.08
         g_mult = 1.0 - tint * 0.16
@@ -283,30 +357,37 @@ def _apply_white_balance_and_saturation(img: FloatImage, color: Dict[str, Any]) 
         gains = np.array([r_mult, g_mult, b_mult], dtype=np.float32)
         lum_norm = float(0.2126 * gains[0] + 0.7152 * gains[1] + 0.0722 * gains[2])
         gains = gains / max(lum_norm, 1e-4)
-        out = np.clip(out * gains[None, None, :], 0.0, 1.0).astype(np.float32)
+        out *= gains[None, None, :]
+        np.clip(out, 0.0, 1.0, out=out)
 
-    vibrance = float(color.get("vibrance", 0.0)) / 100.0
-    saturation = float(color.get("saturation", 0.0)) / 100.0
     if abs(vibrance) > 1e-4 or abs(saturation) > 1e-4:
         lum = _compute_luminance(out)  # (H, W)
         max_c = np.max(out, axis=2)    # (H, W)
         min_c = np.min(out, axis=2)    # (H, W)
         safe_max = np.maximum(max_c, 1e-5)
         sat_est = np.where(max_c > 1e-5, (max_c - min_c) / safe_max, 0.0).astype(np.float32)
+        del max_c, min_c, safe_max
 
-        r, g, b = out[:, :, 0], out[:, :, 1], out[:, :, 2]
-        skin_mask = (
-            np.clip((r - b) * 1.8, 0.0, 1.0)
-            * np.clip(1.0 - np.abs(g - (r + b) * 0.5) * 2.0, 0.3, 1.0)
-        ).astype(np.float32)
-        vib_weight = (1.0 - sat_est) * (1.0 - 0.45 * skin_mask if vibrance > 0 else 1.0)
+        if vibrance > 0:
+            r, g, b = out[:, :, 0], out[:, :, 1], out[:, :, 2]
+            skin_mask = (
+                np.clip((r - b) * 1.8, 0.0, 1.0)
+                * np.clip(1.0 - np.abs(g - (r + b) * 0.5) * 2.0, 0.3, 1.0)
+            ).astype(np.float32)
+            vib_weight = (1.0 - sat_est) * (1.0 - 0.45 * skin_mask)
+            del skin_mask
+        else:
+            vib_weight = 1.0 - sat_est
+        del sat_est
 
         sat_scale = np.clip(1.0 + saturation + vibrance * vib_weight * 0.85, 0.0, 2.5).astype(np.float32)
-        out = np.clip(
-            lum[:, :, None] + (out - lum[:, :, None]) * sat_scale[:, :, None],
-            0.0,
-            1.0,
-        ).astype(np.float32)
+        del vib_weight
+        lum_3d = lum[:, :, None]
+        out -= lum_3d
+        out *= sat_scale[:, :, None]
+        out += lum_3d
+        del lum, lum_3d, sat_scale
+        np.clip(out, 0.0, 1.0, out=out)
 
     return np.ascontiguousarray(out, dtype=np.float32)
 
@@ -421,40 +502,52 @@ def _apply_color_grading(img: FloatImage, grading: Dict[str, Any]) -> FloatImage
 
 
 def _apply_detail_and_optics(img: FloatImage, detail: Dict[str, Any]) -> FloatImage:
-    """Apply Denoise, Sharpening, Vignette, and Film Grain on float32 (H, W, 3)."""
-    out = ensure_rgb_float32(img)
+    """Apply Denoise, Sharpening, Vignette, and Film Grain on float32 (H, W, 3) with scale parity."""
+    denoise = float(detail.get("denoise", 0.0))
+    sharpen_amt = float(detail.get("sharpen_amount", 0.0))
+    vig_amt = float(detail.get("vignette_amount", 0.0)) / 100.0
+    grain_amt = float(detail.get("grain_amount", 0.0))
+
+    if denoise <= 0.5 and sharpen_amt <= 0.5 and abs(vig_amt) <= 1e-4 and grain_amt <= 0.5:
+        return ensure_rgb_float32(img)
+
+    out = ensure_rgb_float32(img).copy()
+    h, w = out.shape[:2]
+    res_scale = max(1.0, max(h, w) / 1280.0)
 
     # 1. Denoise / Smoothing (edge-preserving bilateral filter)
-    denoise = float(detail.get("denoise", 0.0))
     if denoise > 0.5:
         sigma_color = float(0.03 + (denoise / 100.0) * 0.14)
-        sigma_space = float(2.0 + (denoise / 100.0) * 6.0)
+        sigma_space = float((2.0 + (denoise / 100.0) * 6.0) * min(res_scale ** 0.5, 2.5))
         smoothed = cv2.bilateralFilter(
             np.ascontiguousarray(out, dtype=np.float32),
             d=5,
             sigmaColor=sigma_color,
             sigmaSpace=sigma_space,
         )
-        alpha = float(np.clip(denoise / 100.0, 0.0, 1.0))
-        out = np.clip(out * (1.0 - alpha) + smoothed * alpha, 0.0, 1.0).astype(np.float32)
+        alpha = np.float32(np.clip(denoise / 100.0, 0.0, 1.0))
+        out *= np.float32(1.0) - alpha
+        out += smoothed * alpha
+        del smoothed
+        np.clip(out, 0.0, 1.0, out=out)
 
-    # 2. Sharpening (unsharp mask)
-    sharpen_amt = float(detail.get("sharpen_amount", 0.0))
+    # 2. Sharpening (unsharp mask scaled gently for preview vs full-res consistency)
     if sharpen_amt > 0.5:
-        radius = float(np.clip(detail.get("sharpen_radius", 1.2), 0.1, 10.0))
+        base_radius = float(np.clip(detail.get("sharpen_radius", 1.2), 0.1, 10.0))
+        radius = float(np.clip(base_radius * (res_scale ** 0.7), 0.1, 12.0))
         blurred = cv2.GaussianBlur(
             np.ascontiguousarray(out, dtype=np.float32),
             (0, 0),
             sigmaX=radius,
             sigmaY=radius,
         )
-        amount = float(sharpen_amt / 60.0)
-        out = np.clip(out + (out - blurred) * amount, 0.0, 1.0).astype(np.float32)
+        amount = np.float32(sharpen_amt / 60.0)
+        out += (out - blurred) * amount
+        del blurred
+        np.clip(out, 0.0, 1.0, out=out)
 
     # 3. Vignette (amount, midpoint, roundness)
-    vig_amt = float(detail.get("vignette_amount", 0.0)) / 100.0
     if abs(vig_amt) > 1e-4:
-        h, w = out.shape[:2]
         midpoint = float(detail.get("vignette_midpoint", 50.0)) / 100.0
         roundness = float(detail.get("vignette_roundness", 0.0)) / 100.0
 
@@ -463,41 +556,52 @@ def _apply_detail_and_optics(img: FloatImage, detail: Dict[str, Any]) -> FloatIm
 
         aspect = w / float(max(h, 1))
         if roundness > 0:
-            x_scaled = x_norm * (1.0 + roundness * (aspect - 1.0))
+            x_scaled = x_norm * np.float32(1.0 + roundness * (aspect - 1.0))
             y_scaled = y_norm
         else:
             x_scaled = x_norm
-            y_scaled = y_norm * (1.0 + abs(roundness) * 0.35)
+            y_scaled = y_norm * np.float32(1.0 + abs(roundness) * 0.35)
 
-        dist = (np.sqrt(x_scaled * x_scaled + y_scaled * y_scaled) / np.sqrt(2.0)).astype(np.float32)
+        x2 = x_scaled * x_scaled
+        y2 = y_scaled * y_scaled
+        dist = (np.sqrt(x2 + y2) * np.float32(1.0 / np.sqrt(2.0))).astype(np.float32)
+        del x2, y2
         inner = float(np.clip(midpoint * 0.85, 0.05, 0.9))
         falloff = np.clip((dist - inner) / max(1.0 - inner, 0.15), 0.0, 1.4).astype(np.float32)
-        falloff = (falloff * falloff).reshape(h, w)
+        del dist
+        falloff *= falloff
+        falloff = falloff.reshape(h, w)
 
         if vig_amt < 0:
             factor = np.clip(1.0 + vig_amt * falloff * 0.9, 0.0, 1.0).astype(np.float32)
-            out = (out * factor[:, :, None]).astype(np.float32)
+            out *= factor[:, :, None]
+            del factor
         else:
-            out = np.clip(out + vig_amt * falloff[:, :, None] * 0.75, 0.0, 1.0).astype(np.float32)
+            out += np.float32(vig_amt * 0.75) * falloff[:, :, None]
+            np.clip(out, 0.0, 1.0, out=out)
+        del falloff
 
-    # 4. Film Grain (monochrome organic grain scaled by grain_size)
-    grain_amt = float(detail.get("grain_amount", 0.0))
+    # 4. Film Grain (monochrome organic grain scaled proportionally to image resolution)
     if grain_amt > 0.5:
-        h, w = out.shape[:2]
-        grain_size = max(float(detail.get("grain_size", 1.4)), 0.5)
+        grain_size = max(float(detail.get("grain_size", 1.4)), 0.5) * res_scale
         rng = np.random.default_rng(42)
         gh = max(1, int(round(h / grain_size)))
         gw = max(1, int(round(w / grain_size)))
         noise_small = rng.normal(0.0, 1.0, size=(gh, gw)).astype(np.float32)
         noise = cv2.resize(noise_small, (w, h), interpolation=cv2.INTER_LINEAR)
         noise_2d = np.asarray(noise, dtype=np.float32).reshape(h, w)
-        strength = float((grain_amt / 100.0) * 0.12)
+        del noise_small, noise
+        strength = np.float32((grain_amt / 100.0) * 0.12)
         lum = _compute_luminance(out)  # (H, W)
         mid_weight = (1.0 - 0.55 * np.abs(lum - 0.5) * 2.0).astype(np.float32)
+        del lum
         grain_layer = (noise_2d * strength * mid_weight).astype(np.float32)
-        out = np.clip(out + grain_layer[:, :, None], 0.0, 1.0).astype(np.float32)
+        del noise_2d, mid_weight
+        out += grain_layer[:, :, None]
+        del grain_layer
+        np.clip(out, 0.0, 1.0, out=out)
 
-    return np.ascontiguousarray(np.clip(out, 0.0, 1.0), dtype=np.float32)
+    return np.ascontiguousarray(out, dtype=np.float32)
 
 
 def apply_light_and_curves(
@@ -531,13 +635,24 @@ def apply_detail_and_geometry(
     return _apply_detail_and_optics(working, detail_params)
 
 
-def process_image(rgb_image: np.ndarray, state: Dict[str, Any]) -> UInt8Image:
-    """Execute the full non-destructive darkroom pipeline and return uint8 (H, W, 3)."""
+def process_image_float32_lowmem(rgb_image: np.ndarray, state: Dict[str, Any]) -> FloatImage:
+    """Execute the full pipeline sequentially, releasing intermediate buffers to minimize peak RAM."""
     base = ensure_rgb_float32(rgb_image)
     stage1 = apply_light_and_curves(base, state.get("light", {}), state.get("tone_curve", {}))
+    del base
     stage2 = apply_color_and_grading(stage1, state.get("color", {}), state.get("color_grading", {}))
+    del stage1
     stage3 = apply_detail_and_geometry(stage2, state.get("detail", {}), state.get("geometry", {}))
-    return float32_to_uint8(stage3)
+    del stage2
+    return stage3
+
+
+def process_image(rgb_image: np.ndarray, state: Dict[str, Any]) -> UInt8Image:
+    """Execute the full non-destructive darkroom pipeline and return uint8 (H, W, 3)."""
+    stage3 = process_image_float32_lowmem(rgb_image, state)
+    out = float32_to_uint8(stage3)
+    del stage3
+    return out
 
 
 def compute_histogram(rgb_image: np.ndarray, bins: int = 256) -> Dict[str, NDArray[np.float32]]:
@@ -584,10 +699,14 @@ def make_split_comparison(
     edited_img: np.ndarray,
     state: Dict[str, Any],
     split_percent: float = 50.0,
+    orig_aligned: np.ndarray | None = None,
 ) -> UInt8Image:
     """Create a split wipe uint8 image comparing geometry-matched Original (left) vs Edited (right)."""
     edited_u8 = float32_to_uint8(edited_img)
-    orig_geom = float32_to_uint8(apply_geometry(original_img, state.get("geometry", {})))
+    if orig_aligned is not None:
+        orig_geom = float32_to_uint8(orig_aligned)
+    else:
+        orig_geom = float32_to_uint8(apply_geometry(original_img, state.get("geometry", {})))
     if orig_geom.shape != edited_u8.shape:
         orig_geom = cv2.resize(
             orig_geom,
