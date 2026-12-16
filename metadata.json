@@ -1,6 +1,6 @@
 {
   "name": "Lumière Darkroom",
-  "description": "Lightroom-inspired non-destructive photo editor built with Streamlit, Pillow, NumPy, OpenCV, and SciPy, with a live interactive web darkroom preview.",
+  "description": "Lightroom-inspired photo editor built with Streamlit, Pillow, NumPy, OpenCV, and SciPy, with a live interactive web darkroom preview.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

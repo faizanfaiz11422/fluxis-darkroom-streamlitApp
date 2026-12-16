@@ -1,4 +1,4 @@
-"""Vectorized non-destructive image processing pipeline for FLüXiS Darkroom."""
+"""Vectorized image processing pipeline for FLüXiS Darkroom."""
 
 from __future__ import annotations
 
@@ -648,7 +648,7 @@ def process_image_float32_lowmem(rgb_image: np.ndarray, state: Dict[str, Any]) -
 
 
 def process_image(rgb_image: np.ndarray, state: Dict[str, Any]) -> UInt8Image:
-    """Execute the full non-destructive darkroom pipeline and return uint8 (H, W, 3)."""
+    """Execute the full darkroom pipeline and return uint8 (H, W, 3)."""
     stage3 = process_image_float32_lowmem(rgb_image, state)
     out = float32_to_uint8(stage3)
     del stage3

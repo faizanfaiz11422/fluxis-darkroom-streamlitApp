@@ -1,4 +1,4 @@
-"""FLüXiS Darkroom — Lightroom-inspired non-destructive photo editor in Streamlit."""
+"""FLüXiS Darkroom — Lightroom-inspired photo editor in Streamlit."""
 
 from __future__ import annotations
 
@@ -182,7 +182,7 @@ def _discover_samples() -> Dict[str, str]:
 
 
 def _init_session_state() -> None:
-    """Initialize non-destructive session state keys."""
+    """Initialize session state keys."""
     if "edit_state" not in st.session_state:
         st.session_state.edit_state = get_default_edit_state()
     if "widget_version" not in st.session_state:

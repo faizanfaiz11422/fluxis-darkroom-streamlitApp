@@ -54,7 +54,7 @@ CURVE_PRESETS: Dict[str, List[List[int]]] = {
 
 
 def get_default_edit_state() -> Dict[str, Any]:
-    """Return a fresh copy of the canonical non-destructive edit state."""
+    """Return a fresh copy of the canonical edit state."""
     return {
         "light": {
             "exposure": 0.0,       # -5.0 to +5.0 EV
