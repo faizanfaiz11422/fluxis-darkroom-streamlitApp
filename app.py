@@ -46,14 +46,14 @@ PANEL_NAMES: Tuple[str, ...] = ("Light", "Color", "Curve", "Grading", "Detail", 
 
 
 def _inject_darkroom_css() -> None:
-    """Apply distraction-free darkroom styling with top header clearance and non-scrollable canvas."""
+    """Apply distraction-free darkroom styling with top header clearance, non-scrollable desktop canvas, and sticky mobile preview."""
     st.markdown(
         """
         <style>
         html, body, .stApp, section[data-testid="stMain"], .block-container {
             background-color: #0d0e11;
             color: #ecedef;
-            overflow-x: hidden;
+            overflow-x: clip;
             overflow-anchor: none !important;
         }
         header[data-testid="stHeader"] {
@@ -81,7 +81,12 @@ def _inject_darkroom_css() -> None:
             flex-wrap: wrap;
             gap: 0.25rem 0.65rem;
         }
+        div[data-testid="stButton"] > button,
+        div[data-testid="stDownloadButton"] > button {
+            width: 100%;
+        }
         div[data-testid="stImage"] {
+            width: 100%;
             height: clamp(340px, calc(100vh - 14rem), 620px);
             display: flex;
             flex-direction: column;
@@ -135,6 +140,55 @@ def _inject_darkroom_css() -> None:
             color: #8f96a3;
             font-variant-numeric: tabular-nums;
             line-height: 1.45;
+        }
+        @media (max-width: 768px) {
+            .block-container {
+                padding-top: 3.75rem;
+                padding-bottom: 1.5rem;
+                padding-left: 0.75rem;
+                padding-right: 0.75rem;
+            }
+            div[data-testid="stMainBlockContainer"] div[data-testid="stHorizontalBlock"]:first-of-type > div[data-testid="stColumn"]:first-child,
+            section[data-testid="stMain"] div[data-testid="stHorizontalBlock"]:first-of-type > div[data-testid="column"]:first-child {
+                position: sticky;
+                top: 3.25rem;
+                z-index: 20;
+                background-color: #0d0e11;
+                padding-top: 0.25rem;
+                padding-bottom: 0.45rem;
+                border-bottom: 1px solid #23262f;
+            }
+            div[data-testid="stMainBlockContainer"] div[data-testid="stHorizontalBlock"]:first-of-type > div[data-testid="stColumn"]:first-child div[data-testid="stHorizontalBlock"],
+            section[data-testid="stMain"] div[data-testid="stHorizontalBlock"]:first-of-type > div[data-testid="column"]:first-child div[data-testid="stHorizontalBlock"] {
+                flex-wrap: nowrap !important;
+                gap: 0.4rem !important;
+            }
+            div[data-testid="stMainBlockContainer"] div[data-testid="stHorizontalBlock"]:first-of-type > div[data-testid="stColumn"]:first-child div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"],
+            section[data-testid="stMain"] div[data-testid="stHorizontalBlock"]:first-of-type > div[data-testid="column"]:first-child div[data-testid="stHorizontalBlock"] > div[data-testid="column"] {
+                min-width: 0 !important;
+                width: auto !important;
+            }
+            div[data-testid="stImage"] {
+                height: 36vh !important;
+                min-height: 190px;
+                max-height: 38vh !important;
+                padding: 0.25rem;
+            }
+            div[data-testid="stImage"] > img {
+                max-height: calc(100% - 1.4rem) !important;
+            }
+            .histogram-box {
+                height: 98px;
+                padding: 0.4rem 0.55rem 0.25rem 0.55rem;
+            }
+            div[data-testid="stMainBlockContainer"] div[data-testid="stHorizontalBlock"]:first-of-type > div[data-testid="stColumn"]:nth-child(2) div[style*="height: 440px"],
+            div[data-testid="stMainBlockContainer"] div[data-testid="stHorizontalBlock"]:first-of-type > div[data-testid="stColumn"]:nth-child(2) div[style*="height:440px"],
+            section[data-testid="stMain"] div[data-testid="stHorizontalBlock"]:first-of-type > div[data-testid="column"]:nth-child(2) div[style*="height: 440px"],
+            section[data-testid="stMain"] div[data-testid="stHorizontalBlock"]:first-of-type > div[data-testid="column"]:nth-child(2) div[style*="height:440px"] {
+                height: auto !important;
+                max-height: none !important;
+                overflow: visible !important;
+            }
         }
         </style>
         """,
@@ -374,7 +428,7 @@ def _slider_with_reset(
         )
         st.session_state.edit_state[section][field] = val
     with c2:
-        if st.button("↺", key=f"rst_{section}_{field}_{ver}", help=f"Reset {label}", use_container_width=True):
+        if st.button("↺", key=f"rst_{section}_{field}_{ver}", help=f"Reset {label}"):
             st.session_state.edit_state[section][field] = default_val
             _bump_widgets()
             st.rerun(scope="fragment")
@@ -515,19 +569,19 @@ def _render_active_panel(active_panel: str, state: Dict[str, Any], source_name: 
         g = state["geometry"]
         rot_c1, rot_c2, flip_c1, flip_c2 = st.columns(4)
         with rot_c1:
-            if st.button("⟲ 90°", use_container_width=True):
+            if st.button("⟲ 90°"):
                 g["rotate_90"] = (g["rotate_90"] - 90) % 360
                 st.rerun(scope="fragment")
         with rot_c2:
-            if st.button("⟳ 90°", use_container_width=True):
+            if st.button("⟳ 90°"):
                 g["rotate_90"] = (g["rotate_90"] + 90) % 360
                 st.rerun(scope="fragment")
         with flip_c1:
-            if st.button("Flip H", use_container_width=True):
+            if st.button("Flip H"):
                 g["flip_h"] = not g["flip_h"]
                 st.rerun(scope="fragment")
         with flip_c2:
-            if st.button("Flip V", use_container_width=True):
+            if st.button("Flip V"):
                 g["flip_v"] = not g["flip_v"]
                 st.rerun(scope="fragment")
 
@@ -590,7 +644,7 @@ def _render_active_panel(active_panel: str, state: Dict[str, Any], source_name: 
         if st.session_state.custom_presets:
             st.markdown("**Imported Lightroom Presets**")
             for c_name in list(st.session_state.custom_presets.keys()):
-                if st.button(c_name, use_container_width=True, key=f"custom_lr_btn_{c_name}"):
+                if st.button(c_name, key=f"custom_lr_btn_{c_name}"):
                     chosen = copy.deepcopy(st.session_state.custom_presets[c_name])
                     chosen["geometry"] = copy.deepcopy(state["geometry"])
                     st.session_state.edit_state = chosen
@@ -605,7 +659,7 @@ def _render_active_panel(active_panel: str, state: Dict[str, Any], source_name: 
             p_cols = st.columns(2)
             for j, p_name in enumerate(preset_names[i : i + 2]):
                 with p_cols[j]:
-                    if st.button(p_name, use_container_width=True, key=f"preset_btn_{p_name}"):
+                    if st.button(p_name, key=f"preset_btn_{p_name}"):
                         st.session_state.edit_state = apply_preset(p_name, preserve_geometry=True, current_state=state)
                         st.session_state.active_preset = p_name
                         _bump_widgets()
@@ -619,13 +673,12 @@ def _render_active_panel(active_panel: str, state: Dict[str, Any], source_name: 
             data=recipe_str,
             file_name=f"{source_name}_recipe.json",
             mime="application/json",
-            use_container_width=True,
         )
         with st.expander("View / Copy / Load Recipe JSON"):
             st.code(recipe_str, language="json")
             uploaded_recipe = st.file_uploader("Upload Recipe JSON", type=["json"], key="recipe_upload")
             pasted_recipe = st.text_area("Or paste Recipe JSON", height=120, key="recipe_paste")
-            if st.button("Apply Recipe", use_container_width=True):
+            if st.button("Apply Recipe"):
                 raw_text = (
                     uploaded_recipe.getvalue().decode("utf-8")
                     if uploaded_recipe is not None
@@ -739,18 +792,18 @@ def _darkroom_workspace() -> None:
                 key="compare_mode_radio",
             )
         with bar_r:
-            if st.button("Reset All", use_container_width=True):
+            if st.button("Reset All"):
                 _reset_all()
                 st.rerun(scope="fragment")
 
         if mode == "Original":
-            st.image(orig_geom_u8, channels="RGB", use_container_width=True, caption="Original (Preview)")
+            st.image(orig_geom_u8, channels="RGB", caption="Original (Preview)")
         elif mode == "Side-by-Side":
             c_left, c_right = st.columns(2)
             with c_left:
-                st.image(orig_geom_u8, channels="RGB", use_container_width=True, caption="Original")
+                st.image(orig_geom_u8, channels="RGB", caption="Original")
             with c_right:
-                st.image(edited_u8, channels="RGB", use_container_width=True, caption="Edited")
+                st.image(edited_u8, channels="RGB", caption="Edited")
         elif mode == "Split Wipe":
             split_img = make_split_comparison(
                 st.session_state["preview_base"],
@@ -762,7 +815,6 @@ def _darkroom_workspace() -> None:
             st.image(
                 split_img,
                 channels="RGB",
-                use_container_width=True,
                 caption=f"Original ({st.session_state.split_pos}%) | Edited",
             )
             st.session_state.split_pos = st.slider(
@@ -773,7 +825,7 @@ def _darkroom_workspace() -> None:
                 key="split_pos_slider",
             )
         else:
-            st.image(edited_u8, channels="RGB", use_container_width=True)
+            st.image(edited_u8, channels="RGB")
 
     with ctrl_col:
         st.markdown(_render_histogram_svg(hist_data), unsafe_allow_html=True)
@@ -857,7 +909,7 @@ def main() -> None:
         exp_quality = st.slider("Quality", 50, 100, 92, disabled=(exp_fmt in ("PNG", "TIFF")))
 
         current_state_sig = (_freeze(st.session_state.edit_state), exp_fmt, exp_quality, image_sig)
-        if st.button("Prepare Full-Res Export", type="primary", use_container_width=True):
+        if st.button("Prepare Full-Res Export", type="primary"):
             with st.spinner(f"Rendering {orig_w} × {orig_h} px full-resolution export..."):
                 full_base = decode_image_float32(st.session_state["active_image_bytes"])
                 rendered_full = process_image_float32_lowmem(full_base, st.session_state.edit_state)
@@ -881,7 +933,6 @@ def main() -> None:
                 data=payload,
                 file_name=filename,
                 mime=mime,
-                use_container_width=True,
             )
 
     _darkroom_workspace()
