@@ -1,11 +1,27 @@
-<div align="center">
+# FLüXiS Darkroom — Streamlit Photo Editor
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+A modular, non-destructive Lightroom-inspired photo editor built with **Streamlit**, **Pillow**, **NumPy**, **OpenCV (`opencv-python-headless`)**, and **SciPy**.
 
-  <h1>Built with AI Studio</h2>
+## Architecture
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+- `app.py` — Streamlit darkroom layout (`layout="wide"`), session state management, `@st.cache_data` proxy rendering, live RGB/Luminance SVG histogram, comparison views (Edited, Split Wipe, Side-by-Side, Original), and full-resolution export.
+- `image_engine.py` — Vectorized float32 image processing pipeline: Geometry (90°/fine straighten, flips, aspect crop), Light (EV Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Gamma), Color (Temperature/Tint, Vibrance with skin-tone protection, Saturation, 8-band feathered HSL Color Mixer), PCHIP Tone Curves (Master RGB + R/G/B), 3-Way Color Grading, and Detail/Optics (Sharpen, Bilateral Denoise, Vignette, Film Grain).
+- `presets.py` — Canonical edit state schema, Tone Curve shape presets, Film/Look presets (*Crisp Landscape*, *Warm Portrait*, *Moody Film*, *B&W Silver*, *Cinestill Dusk*), and JSON recipe serialization/validation.
+- `.streamlit/config.toml` — Darkroom theme palette (`#0D0E11` canvas, `#15171C` control surface, `#E5A93C` amber accent).
+- `requirements.txt` — Cloud-ready Python dependencies pinning `opencv-python-headless` to avoid `libGL.so.1` system dependency errors.
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+## Local Development
 
-</div>
+```bash
+python -m venv .venv
+source .venv/bin/activate  # On Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+## Deploying to Streamlit Community Cloud
+
+1. Push `app.py`, `image_engine.py`, `presets.py`, `requirements.txt`, and `.streamlit/config.toml` to a GitHub repository.
+2. Open [share.streamlit.io](https://share.streamlit.io) and click **New app**.
+3. Select your repository, branch, and set **Main file path** to `app.py`.
+4. Click **Deploy**. Because `requirements.txt` uses `opencv-python-headless` and pure Python/wheel scientific libraries (`numpy`, `scipy`, `Pillow`), no `packages.txt` OS-level apt dependencies are required.
