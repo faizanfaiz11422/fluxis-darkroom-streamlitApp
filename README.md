@@ -5,7 +5,7 @@ A modular, non-destructive Lightroom-inspired photo editor built with **Streamli
 ## Architecture
 
 - `streamlit_app.py` — Default Streamlit Community Cloud entrypoint that launches `app.main()`.
-- `app.py` — Streamlit darkroom layout (`layout="wide"`), session state management, `@st.cache_data` proxy rendering, live RGB/Luminance SVG histogram, comparison views (Edited, Split Wipe, Side-by-Side, Original), and full-resolution export.
+- `app.py` — Streamlit darkroom layout (`layout="wide"`), two-column stationary canvas + scrollable control panel, `@st.fragment` interaction isolation, staged `@st.cache_data` full-resolution pipeline, live RGB/Luminance SVG histogram, comparison views (Edited, Split Wipe, Side-by-Side, Original), and on-demand export encoding.
 - `image_engine.py` — Vectorized float32 image processing pipeline: Geometry (90°/fine straighten, flips, aspect crop), Light (EV Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Gamma), Color (Temperature/Tint, Vibrance with skin-tone protection, Saturation, 8-band feathered HSL Color Mixer), PCHIP Tone Curves (Master RGB + R/G/B), 3-Way Color Grading, and Detail/Optics (Sharpen, Bilateral Denoise, Vignette, Film Grain).
 - `presets.py` — Canonical edit state schema, Tone Curve shape presets, Film/Look presets (*Crisp Landscape*, *Warm Portrait*, *Moody Film*, *B&W Silver*, *Cinestill Dusk*), Lightroom `.xmp`/`.lrtemplate` parser, and JSON recipe serialization/validation.
 - `.streamlit/config.toml` — Darkroom theme palette (`#0D0E11` canvas, `#15171C` control surface, `#E5A93C` amber accent).
