@@ -46,29 +46,80 @@ PANEL_NAMES: Tuple[str, ...] = ("Light", "Color", "Curve", "Grading", "Detail", 
 
 
 def _inject_darkroom_css() -> None:
-    """Apply distraction-free darkroom styling without clipping labels or causing horizontal overflow."""
+    """Apply distraction-free darkroom styling with top header clearance and non-scrollable canvas."""
     st.markdown(
         """
         <style>
-        html, body, .stApp {
+        html, body, .stApp, section[data-testid="stMain"], .block-container {
             background-color: #0d0e11;
             color: #ecedef;
             overflow-x: hidden;
+            overflow-anchor: none !important;
+        }
+        header[data-testid="stHeader"] {
+            background-color: rgba(13, 14, 17, 0.92);
+            backdrop-filter: blur(6px);
         }
         section[data-testid="stSidebar"] {
             background-color: #13151a;
             border-right: 1px solid #23262f;
         }
         .block-container {
-            padding-top: 1rem;
-            padding-bottom: 1rem;
+            padding-top: 5rem;
+            padding-bottom: 0.75rem;
             padding-left: 1.25rem;
             padding-right: 1.25rem;
             max-width: 100%;
         }
+        div[data-testid="stMainBlockContainer"] div[data-testid="stHorizontalBlock"]:first-of-type > div[data-testid="stColumn"]:first-child,
+        section[data-testid="stMain"] div[data-testid="stHorizontalBlock"]:first-of-type > div[data-testid="column"]:first-child {
+            position: sticky;
+            top: 5rem;
+            align-self: flex-start;
+        }
         div[data-testid="stRadio"] > div[role="radiogroup"] {
             flex-wrap: wrap;
             gap: 0.25rem 0.65rem;
+        }
+        div[data-testid="stImage"] {
+            height: clamp(340px, calc(100vh - 14rem), 620px);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            overflow: hidden !important;
+            background: #090a0d;
+            border: 1px solid #242731;
+            border-radius: 8px;
+            padding: 0.4rem;
+            box-sizing: border-box;
+        }
+        div[data-testid="stImageContainer"] {
+            flex: 1 1 auto;
+            min-height: 0;
+            width: 100%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            overflow: hidden !important;
+        }
+        div[data-testid="stImage"] img {
+            max-height: 100% !important;
+            max-width: 100% !important;
+            width: auto !important;
+            height: auto !important;
+            object-fit: contain !important;
+            display: block;
+            margin: 0 auto;
+        }
+        div[data-testid="stImage"] > img {
+            max-height: calc(100% - 1.75rem) !important;
+        }
+        div[data-testid="stImageCaption"] {
+            flex: 0 0 auto;
+            margin-top: 0.25rem;
+            font-size: 0.78rem;
+            color: #8f96a3;
         }
         .histogram-box {
             background: #090a0d;
@@ -76,6 +127,8 @@ def _inject_darkroom_css() -> None:
             border-radius: 6px;
             padding: 0.5rem 0.65rem 0.35rem 0.65rem;
             margin-bottom: 0.5rem;
+            height: 118px;
+            box-sizing: border-box;
         }
         .meta-line {
             font-size: 0.78rem;
@@ -588,64 +641,107 @@ def _render_active_panel(active_panel: str, state: Dict[str, Any], source_name: 
                         st.error(f"Invalid recipe JSON: {exc}")
 
 
+def _sync_widgets_to_state() -> None:
+    """Sync live widget values from st.session_state before rendering so previews update without st.empty flicker."""
+    ss = st.session_state
+    state = ss.edit_state
+    ver = ss.widget_version
+
+    if "active_panel_radio" in ss:
+        ss.active_panel = ss["active_panel_radio"]
+    if "compare_mode_radio" in ss:
+        ss.compare_mode = ss["compare_mode_radio"]
+    if "split_pos_slider" in ss:
+        ss.split_pos = int(ss["split_pos_slider"])
+
+    for field in ("exposure", "contrast", "highlights", "shadows", "whites", "blacks", "gamma"):
+        k = f"light_{field}_{ver}"
+        if k in ss:
+            state["light"][field] = ss[k]
+
+    for field in ("temperature", "tint", "vibrance", "saturation"):
+        k = f"color_{field}_{ver}"
+        if k in ss:
+            state["color"][field] = ss[k]
+
+    if f"hsl_band_sel_{ver}" in ss:
+        ss.active_hsl_band = ss[f"hsl_band_sel_{ver}"]
+    for band in HSL_BANDS:
+        for short_k, full_k in (("h", "hue"), ("s", "saturation"), ("l", "luminance")):
+            k = f"hsl_{band}_{short_k}_{ver}"
+            if k in ss:
+                state["color"]["hsl"][band][full_k] = ss[k]
+
+    if f"curve_ch_{ver}" in ss:
+        ss.active_curve_channel = ss[f"curve_ch_{ver}"]
+    for ch in ("rgb", "red", "green", "blue"):
+        pts = state["tone_curve"][ch]
+        for idx, pt in enumerate(pts):
+            k = f"curve_pt_{ch}_{idx}_{ver}"
+            if k in ss:
+                pt[1] = int(ss[k])
+
+    for zone_key in ("shadows", "midtones", "highlights"):
+        for short_k, full_k in (("h", "hue"), ("s", "saturation"), ("l", "luminance")):
+            k = f"cg_{zone_key}_{short_k}_{ver}"
+            if k in ss:
+                state["color_grading"][zone_key][full_k] = ss[k]
+    if f"cg_blend_{ver}" in ss:
+        state["color_grading"]["blending"] = ss[f"cg_blend_{ver}"]
+    if f"cg_bal_{ver}" in ss:
+        state["color_grading"]["balance"] = ss[f"cg_bal_{ver}"]
+
+    for field in (
+        "sharpen_amount",
+        "sharpen_radius",
+        "denoise",
+        "vignette_amount",
+        "vignette_midpoint",
+        "vignette_roundness",
+        "grain_amount",
+        "grain_size",
+    ):
+        k = f"detail_{field}_{ver}"
+        if k in ss:
+            state["detail"][field] = ss[k]
+
+    if f"geometry_straighten_{ver}" in ss:
+        state["geometry"]["straighten"] = ss[f"geometry_straighten_{ver}"]
+    if f"geom_crop_{ver}" in ss:
+        state["geometry"]["crop_ratio"] = ss[f"geom_crop_{ver}"]
+
+
 @st.fragment
 def _darkroom_workspace() -> None:
-    """Isolated fragment: syncs slider inputs first, then computes 1280px staged preview & histogram."""
+    """Isolated fragment: syncs slider inputs first, then renders non-scrolling canvas & controls."""
+    _sync_widgets_to_state()
     state = st.session_state.edit_state
     source_name: str = st.session_state.get("active_source_name", "sample_image")
+    mode = st.session_state.compare_mode
+
+    edited_u8, hist_data, orig_geom_u8 = _run_preview_staged(
+        state,
+        need_orig_aligned=(mode != "Edited"),
+    )
 
     canvas_col, ctrl_col = st.columns([1.4, 1], gap="large")
-
-    # Render controls FIRST in Python so any slider move updates `state` on the SAME rerun
-    # before the preview image and histogram are computed.
-    with ctrl_col:
-        hist_slot = st.empty()
-
-        active_panel = st.radio(
-            "Editing Panel",
-            list(PANEL_NAMES),
-            horizontal=True,
-            label_visibility="collapsed",
-            index=list(PANEL_NAMES).index(st.session_state.active_panel),
-            key="active_panel_radio",
-        )
-        st.session_state.active_panel = active_panel
-
-        with st.container(height=580, border=False):
-            _render_active_panel(active_panel, state, source_name)
 
     with canvas_col:
         bar_l, bar_r = st.columns([0.78, 0.22], vertical_alignment="center")
         with bar_l:
             modes = ["Edited", "Split Wipe", "Side-by-Side", "Original"]
-            mode = st.radio(
+            st.radio(
                 "View Mode",
                 modes,
                 horizontal=True,
                 label_visibility="collapsed",
-                index=modes.index(st.session_state.compare_mode),
+                index=modes.index(mode),
                 key="compare_mode_radio",
             )
-            st.session_state.compare_mode = mode
         with bar_r:
             if st.button("Reset All", use_container_width=True):
                 _reset_all()
                 st.rerun(scope="fragment")
-
-        if mode == "Split Wipe":
-            st.session_state.split_pos = st.slider(
-                "Split Position (%)",
-                min_value=5,
-                max_value=95,
-                value=int(st.session_state.split_pos),
-                key="split_pos_slider",
-            )
-
-        edited_u8, hist_data, orig_geom_u8 = _run_preview_staged(
-            state,
-            need_orig_aligned=(mode != "Edited"),
-        )
-        hist_slot.markdown(_render_histogram_svg(hist_data), unsafe_allow_html=True)
 
         if mode == "Original":
             st.image(orig_geom_u8, channels="RGB", use_container_width=True, caption="Original (Preview)")
@@ -669,8 +765,31 @@ def _darkroom_workspace() -> None:
                 use_container_width=True,
                 caption=f"Original ({st.session_state.split_pos}%) | Edited",
             )
+            st.session_state.split_pos = st.slider(
+                "Split Position (%)",
+                min_value=5,
+                max_value=95,
+                value=int(st.session_state.split_pos),
+                key="split_pos_slider",
+            )
         else:
             st.image(edited_u8, channels="RGB", use_container_width=True)
+
+    with ctrl_col:
+        st.markdown(_render_histogram_svg(hist_data), unsafe_allow_html=True)
+
+        active_panel = st.radio(
+            "Editing Panel",
+            list(PANEL_NAMES),
+            horizontal=True,
+            label_visibility="collapsed",
+            index=list(PANEL_NAMES).index(st.session_state.active_panel),
+            key="active_panel_radio",
+        )
+        st.session_state.active_panel = active_panel
+
+        with st.container(height=440, border=False):
+            _render_active_panel(active_panel, state, source_name)
 
 
 def main() -> None:
