@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Check, Copy, Download, X } from 'lucide-react';
+import streamlitAppPy from '../../streamlit_app.py?raw';
 import appPy from '../../app.py?raw';
 import imageEnginePy from '../../image_engine.py?raw';
 import presetsPy from '../../presets.py?raw';
@@ -13,6 +14,7 @@ interface StreamlitCodeModalProps {
 }
 
 const FILES = [
+  { name: 'streamlit_app.py', content: streamlitAppPy, desc: 'Streamlit Community Cloud default entrypoint delegating to app.py' },
   { name: 'app.py', content: appPy, desc: 'Streamlit darkroom UI, @st.cache_data proxy pipeline & live SVG histogram' },
   { name: 'image_engine.py', content: imageEnginePy, desc: 'Vectorized NumPy/OpenCV/SciPy pipeline & full-resolution export' },
   { name: 'presets.py', content: presetsPy, desc: 'Canonical edit schema, 8-band HSL, curve presets & JSON recipe helpers' },
