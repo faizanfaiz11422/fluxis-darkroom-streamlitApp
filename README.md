@@ -4,19 +4,24 @@
 
 ### *Non-Destructive RAW-Style Tonal, Color & Curve Studio*
 
-[![Streamlit App](https://img.shields.io/badge/Launch%20App-Streamlit%20Cloud-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white)](https://fluxisdarkroom.streamlit.app/)
+[![Streamlit App](https://img.shields.io/badge/Streamlit-Live%20App-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white)](https://fluxisdarkroom.streamlit.app/)
+[![Google AI Studio](https://img.shields.io/badge/Google%20AI%20Studio-Build%20Link-4285F4?style=for-the-badge&logo=google&logoColor=white)](https://fluxisdarkroom.ai.studio/)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![OpenCV](https://img.shields.io/badge/OpenCV-Headless-5C3EE8?style=for-the-badge&logo=opencv&logoColor=white)](https://pypi.org/project/opencv-python-headless/)
 
 <br>
 
 <a href="https://fluxisdarkroom.streamlit.app/" target="_blank">
-  <img src="https://img.shields.io/badge/%E2%96%B6%EF%B8%8E%20OPEN%20FL%C3%BCXiS%20DARKROOM%20LIVE-0F172A?style=for-the-badge&logo=sparkles&logoColor=F59E0B" alt="Open FLüXiS Darkroom">
+  <img src="https://img.shields.io/badge/%E2%96%B6%EF%B8%8E%20LAUNCH%20STREAMLIT%20APP-0F172A?style=for-the-badge&logo=streamlit&logoColor=FF4B4B" alt="Launch FLüXiS Darkroom on Streamlit">
+</a>
+&nbsp;&nbsp;
+<a href="https://fluxisdarkroom.ai.studio/" target="_blank">
+  <img src="https://img.shields.io/badge/%E2%9C%A8%20OPEN%20IN%20GOOGLE%20AI%20STUDIO-0F172A?style=for-the-badge&logo=google&logoColor=60A5FA" alt="Open FLüXiS Darkroom in Google AI Studio">
 </a>
 
 <br>
 
-**[Live Demo](https://fluxisdarkroom.streamlit.app/)** • **[Features](#key-features)** • **[Architecture](#pipeline--performance-architecture)** • **[Local Setup](#getting-started-locally)**
+**[Streamlit App](https://fluxisdarkroom.streamlit.app/)** • **[AI Studio](https://fluxisdarkroom.ai.studio/)** • **[Features](#key-features)** • **[Architecture](#pipeline--performance-architecture)** • **[Local Setup](#getting-started-locally)**
 
 </div>
 
